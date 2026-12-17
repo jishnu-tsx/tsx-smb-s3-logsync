@@ -68,6 +68,9 @@ def make_target_dict(**overrides: Any) -> dict[str, Any]:
     """Return a valid target config dictionary with optional overrides."""
     base: dict[str, Any] = {
         "name": "spi_line1_01",
+        "plant_name": "plant1",
+        "bay_name": "bay1",
+        "side": "TOP",
         "enabled": True,
         "daily_append": False,
         "ip": "10.10.1.11",

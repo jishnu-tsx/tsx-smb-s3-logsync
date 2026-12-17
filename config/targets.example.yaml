@@ -1,6 +1,9 @@
 targets:
   # Example 1: Flat log folder with per-board files (daily_append: false)
   - name: "spi_line1_01"
+    plant_name: "plant1"
+    bay_name: "bay1"
+    side: "TOP"                     # TOP | BOT
     enabled: true
     daily_append: false             # Uses scoped ListObjectsV2 + --update --use-server-modtime
     ip: "10.10.1.11"
@@ -29,6 +32,9 @@ targets:
 
   # Example 2: Continuously appended daily log file (daily_append: true)
   - name: "pnp_line1_02"
+    plant_name: "plant1"
+    bay_name: "bay1"
+    side: "TOP"
     enabled: true
     daily_append: true              # Uses --no-traverse --s3-upload-cutoff 0 --ignore-size; requires min_age: null
     ip: "10.10.1.12"
@@ -57,6 +63,9 @@ targets:
 
   # Example 3: Nested per-board subfolder tree (daily_append: false + max_depth: 2 => auto --fast-list)
   - name: "aoi_line1_03"
+    plant_name: "plant1"
+    bay_name: "bay1"
+    side: "BOT"
     enabled: true
     daily_append: false             # max_depth != 1 => automatically adds --fast-list on scoped machine prefix
     ip: "10.10.1.13"

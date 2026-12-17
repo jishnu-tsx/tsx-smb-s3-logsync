@@ -332,7 +332,7 @@ def test_consecutive_idle_watchdog(
         run_once=True,
     )
     # Seed _idle_since 2 hours in the past
-    sched._idle_since["dated_t"] = time.time() - 7200
+    sched._idle_since[("TOP", "dated_t")] = time.time() - 7200
     assert sched.run() == EXIT_OK
     err = capsys.readouterr().err
     assert "continuously idle" in err
@@ -477,11 +477,47 @@ def test_pending_prefix_txt_written_before_rclone_and_retained(tmp_path: Path) -
     sched = SyncScheduler(cfg, _Runner(), audit, CircuitBreaker(), run_once=True)  # type: ignore[arg-type]
     assert sched.run() == EXIT_OK
 
-    expected_prefix = "temp/jabil/aoi/shared/per_board\n"
+    expected_prefix = "temp/jabil/TOP/aoi/shared/per_board\n"
     assert observed_pre_rclone == [expected_prefix]
     leftover = sorted(pending_dir.glob("*.txt"))
     assert len(leftover) == 1
     assert leftover[0].read_text(encoding="utf-8") == expected_prefix
+
+
+def test_scheduler_allows_same_target_name_across_top_and_bot(tmp_path: Path) -> None:
+    """Two targets sharing name on TOP and BOT run independently with side-scoped prefixes."""
+    cfg = make_app_config(
+        s3_overrides={"bucket": "plant-raw-logs", "prefix": "temp/jabil"},
+        targets=[
+            make_target_dict(name="aoi", side="TOP", ip="10.10.1.11", smb_share="Logs"),
+            make_target_dict(name="aoi", side="BOT", ip="10.10.1.12", smb_share="Logs"),
+        ],
+        tmp_path=tmp_path,
+    )
+    executed_dests: list[str] = []
+
+    class _Runner:
+        def terminate_all_active(self, grace_sec: float = 5.0) -> None:
+            pass
+
+        def execute(self, inv, timeout_sec, missing_is_idle, shutdown_event):
+            executed_dests.append(inv.argv[3])
+            return _ok_result("ok")
+
+    audit = AuditLogger(tmp_path / "logs", "r_sides", 30, [])
+    sched = SyncScheduler(cfg, _Runner(), audit, CircuitBreaker(), run_once=True)  # type: ignore[arg-type]
+    assert sched.run() == EXIT_OK
+    assert sorted(executed_dests) == [
+        "dst:plant-raw-logs/temp/jabil/BOT/aoi/Logs/reports/output",
+        "dst:plant-raw-logs/temp/jabil/TOP/aoi/Logs/reports/output",
+    ]
+    pending_contents = sorted(
+        p.read_text(encoding="utf-8") for p in (tmp_path / "logs" / "pending").glob("*.txt")
+    )
+    assert pending_contents == [
+        "temp/jabil/BOT/aoi/Logs/reports/output\n",
+        "temp/jabil/TOP/aoi/Logs/reports/output\n",
+    ]
 
 
 def test_dry_run_skips_pending_txt_files(tmp_path: Path) -> None:

@@ -325,7 +325,7 @@ def build_copy_invocation(
         assert "--update" in argv and "--use-server-modtime" in argv
         if target.max_depth != 1:
             assert "--fast-list" in argv
-    assert f"/{target.name}/" in dest_uri
+    assert f"/{target.side}/{target.name}/" in dest_uri
     assert pw.get_secret_value() not in " ".join(argv)
 
     env = build_rclone_env(

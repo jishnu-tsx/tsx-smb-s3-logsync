@@ -55,7 +55,7 @@ def _write_pending_prefix_file(
     """Atomically write the target S3 prefix to a .txt file before running rclone copy."""
     _, s3_prefix = target.build_s3_dest_path(s3_cfg, subpath).split("/", 1)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    pending_path = pending_dir / f"{stamp}_{target.name}_{uuid.uuid4().hex[:8]}.txt"
+    pending_path = pending_dir / f"{stamp}_{target.side}_{target.name}_{uuid.uuid4().hex[:8]}.txt"
     pending_dir.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         dir=pending_dir,
@@ -144,16 +144,16 @@ class SyncScheduler:
         self._state_lock = threading.Lock()
         self._enabled_targets = [t for t in config.targets if t.enabled]
         startup_ts = time.time()
-        self._schedule: dict[str, dict[str, Any]] = {
-            t.name: {"next_run_at": startup_ts, "is_running": False}
+        self._schedule: dict[tuple[str, str], dict[str, Any]] = {
+            t.target_key: {"next_run_at": startup_ts, "is_running": False}
             for t in self._enabled_targets
         }
         self._active_ip_counts: dict[str, int] = {}
         self._verified_creds: set[tuple[str | None, str, str | None]] = set()
         self._in_flight_unverified_creds: set[tuple[str | None, str, str | None]] = set()
-        self._idle_since: dict[str, float | None] = {}
-        self._last_idle_alert: dict[str, float] = {}
-        self._completed_once: set[str] = set()
+        self._idle_since: dict[tuple[str, str], float | None] = {}
+        self._last_idle_alert: dict[tuple[str, str], float] = {}
+        self._completed_once: set[tuple[str, str]] = set()
 
     def _signal_handler(self, signum: int, frame: Any) -> None:
         # Signal handler MUST ONLY set shutdown_event (no locks, I/O, or sleeps).
@@ -164,13 +164,13 @@ class SyncScheduler:
         signal.signal(signal.SIGINT, self._signal_handler)
         signal.signal(signal.SIGTERM, self._signal_handler)
 
-    def _on_future_done(self, target_name: str, fut: Future[None]) -> None:
+    def _on_future_done(self, target_label: str, fut: Future[None]) -> None:
         if fut.cancelled():
             return
         exc = fut.exception()
         if exc is not None:
             print(
-                f"ERROR: Uncaught worker exception for target '{target_name}': {exc}",
+                f"ERROR: Uncaught worker exception for target '{target_label}': {exc}",
                 file=sys.stderr,
             )
             traceback.print_exception(
@@ -182,7 +182,7 @@ class SyncScheduler:
             return False
         for t in self._enabled_targets:
             if (
-                t.name not in self._completed_once
+                t.target_key not in self._completed_once
                 and not self.circuit_breaker.is_quarantined(t)
             ):
                 return False
@@ -190,7 +190,7 @@ class SyncScheduler:
 
     def run(self) -> int:
         """Run the polling scheduler until shutdown, circuit breaker trip, or --once completion."""
-        target_names = ", ".join(t.name for t in self._enabled_targets)
+        target_names = ", ".join(f"{t.side}/{t.name}" for t in self._enabled_targets)
         print(
             f"INFO: log_sync started targets=[{target_names}] "
             f"dry_run={self.dry_run} once={self.run_once} "
@@ -215,9 +215,9 @@ class SyncScheduler:
                     for target in self._enabled_targets:
                         if active_count >= self.config.global_.max_concurrent_targets:
                             break
-                        if self.run_once and target.name in self._completed_once:
+                        if self.run_once and target.target_key in self._completed_once:
                             continue
-                        st = self._schedule[target.name]
+                        st = self._schedule[target.target_key]
                         if st["is_running"] or now < st["next_run_at"]:
                             continue
                         if self.circuit_breaker.is_quarantined(target):
@@ -245,7 +245,9 @@ class SyncScheduler:
 
                 for target in to_submit:
                     fut = executor.submit(self._execute_target, target)
-                    fut.add_done_callback(partial(self._on_future_done, target.name))
+                    fut.add_done_callback(
+                        partial(self._on_future_done, f"{target.side}/{target.name}")
+                    )
 
                 with self._state_lock:
                     if self.run_once and self._all_once_finished_unlocked():
@@ -360,29 +362,30 @@ class SyncScheduler:
                     self._verified_creds.add(target.credential_key)
 
                 now_ts = time.time()
+                tkey = target.target_key
                 if missing_is_idle and all_idle and not had_lockout:
-                    if self._idle_since.get(target.name) is None:
-                        self._idle_since[target.name] = now_ts
-                    idle_start = self._idle_since[target.name]
+                    if self._idle_since.get(tkey) is None:
+                        self._idle_since[tkey] = now_ts
+                    idle_start = self._idle_since[tkey]
                     assert idle_start is not None
                     idle_threshold = self.config.global_.idle_alert_hours * 3600
                     if (now_ts - idle_start) >= idle_threshold:
-                        last_alert = self._last_idle_alert.get(target.name, 0.0)
+                        last_alert = self._last_idle_alert.get(tkey, 0.0)
                         if (now_ts - last_alert) >= 6 * 3600:
-                            self._last_idle_alert[target.name] = now_ts
+                            self._last_idle_alert[tkey] = now_ts
                             print(
-                                f"WARNING: target '{target.name}' has been continuously idle "
+                                f"WARNING: target '{target.side}/{target.name}' has been continuously idle "
                                 f"for > {self.config.global_.idle_alert_hours}h — verify smb_subpath/share",
                                 file=sys.stderr,
                             )
                 elif not all_idle:
-                    self._idle_since[target.name] = None
+                    self._idle_since[tkey] = None
 
-                self._completed_once.add(target.name)
+                self._completed_once.add(tkey)
         finally:
             with self._state_lock:
-                self._schedule[target.name]["is_running"] = False
-                self._schedule[target.name]["next_run_at"] = (
+                self._schedule[target.target_key]["is_running"] = False
+                self._schedule[target.target_key]["next_run_at"] = (
                     time.time() + target.polling_interval_sec
                 )
                 remaining = self._active_ip_counts.get(target.ip, 0) - 1

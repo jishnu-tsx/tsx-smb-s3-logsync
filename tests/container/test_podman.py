@@ -35,6 +35,9 @@ def _write_test_config(
         "targets": [
             {
                 "name": "test_pc_01",
+                "plant_name": "plant1",
+                "bay_name": "bay1",
+                "side": "TOP",
                 "enabled": True,
                 "daily_append": False,
                 "ip": ip,

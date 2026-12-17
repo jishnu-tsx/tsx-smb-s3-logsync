@@ -7,7 +7,7 @@ import re
 from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 import yaml
@@ -266,6 +266,9 @@ class TargetConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str
+    plant_name: str
+    bay_name: str
+    side: Literal["TOP", "BOT"]
     enabled: bool = True
     daily_append: bool = False
     ip: str
@@ -299,6 +302,27 @@ class TargetConfig(BaseModel):
                 f"target.name '{v}' must match ^[A-Za-z0-9_-]{{1,64}}$"
             )
         return cleaned
+
+    @field_validator("plant_name", "bay_name")
+    @classmethod
+    def _validate_location_name(cls, v: str) -> str:
+        cleaned = v.strip()
+        if (
+            not cleaned
+            or "/" in cleaned
+            or "\\" in cleaned
+            or cleaned in (".", "..")
+            or any(ord(c) < 32 for c in cleaned)
+        ):
+            raise ValueError(f"Invalid location component '{v}'")
+        return cleaned
+
+    @field_validator("side", mode="before")
+    @classmethod
+    def _validate_side(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            return v.strip()
+        return v
 
     @field_validator("ip")
     @classmethod
@@ -465,6 +489,11 @@ class TargetConfig(BaseModel):
         return self
 
     @property
+    def target_key(self) -> tuple[str, str]:
+        """Return unique target identity scoped by side and machine name."""
+        return (self.side, self.name)
+
+    @property
     def smb_full_path(self) -> str:
         """Return '<smb_share>/<smb_subpath>' or '<smb_share>' when subpath is empty."""
         return f"{self.smb_share}/{self.smb_subpath}" if self.smb_subpath else self.smb_share
@@ -485,8 +514,8 @@ class TargetConfig(BaseModel):
     def build_s3_dest_path(
         self, s3_cfg: S3Config, resolved_subpath: str | None = None
     ) -> str:
-        """Build the machine-scoped S3 destination path '<bucket>/<prefix>/<target.name>/...'."""
-        parts = [s3_cfg.prefix, self.name, self.smb_full_path, resolved_subpath]
+        """Build the S3 destination path '<bucket>/<prefix>/<side>/<target.name>/<smb_share>/...'."""
+        parts = [s3_cfg.prefix, self.side, self.name, self.smb_full_path, resolved_subpath]
         joined = "/".join(p for p in parts if p)
         return f"{s3_cfg.bucket}/{joined}"
 
@@ -531,11 +560,13 @@ class AppConfig(BaseModel):
         if len(self.targets) < 1:
             raise ValueError("Configuration must define at least one target")
 
-        seen_names: set[str] = set()
+        seen_keys: set[tuple[str, str]] = set()
         for target in self.targets:
-            if target.name in seen_names:
-                raise ValueError(f"Duplicate target name '{target.name}'")
-            seen_names.add(target.name)
+            if target.target_key in seen_keys:
+                raise ValueError(
+                    f"Duplicate target name '{target.name}' for side '{target.side}'"
+                )
+            seen_keys.add(target.target_key)
 
         if not any(t.enabled for t in self.targets):
             raise ValueError("At least one target must be enabled")

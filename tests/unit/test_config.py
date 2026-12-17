@@ -28,6 +28,9 @@ def test_load_example_yaml(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
         """
 targets:
   - name: "spi_line1_01"
+    plant_name: "plant1"
+    bay_name: "bay1"
+    side: "TOP"
     daily_append: false
     ip: "10.10.1.11"
     port: 445
@@ -42,6 +45,9 @@ targets:
     min_age: "90s"
     bwlimit: "4M"
   - name: "pnp_line1_02"
+    plant_name: "plant1"
+    bay_name: "bay1"
+    side: "TOP"
     daily_append: true
     ip: "10.10.1.12"
     domain: null
@@ -57,6 +63,9 @@ targets:
     min_age: null
     bwlimit: "4M"
   - name: "aoi_line1_03"
+    plant_name: "plant1"
+    bay_name: "bay2"
+    side: "BOT"
     daily_append: false
     ip: "10.10.1.13"
     domain: "FACTORY"
@@ -174,21 +183,35 @@ def test_env_fallbacks_and_max_age_precedence(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_build_s3_dest_path_machine_scoped() -> None:
-    """Identical shares/subpaths on different machines produce distinct S3 prefixes."""
+    """Builds <bucket>/<prefix>/<side>/<target.name>/<smb_share>/... without machine IP."""
     s3 = S3Config.model_validate(make_s3_dict(prefix="prod/line1"))
     t1 = TargetConfig.model_validate(
-        make_target_dict(name="aoi_01", smb_share="LogsShare", smb_subpath="reports/output")
+        make_target_dict(
+            name="aoi_01",
+            side="TOP",
+            ip="10.10.1.11",
+            smb_share="LogsShare",
+            smb_subpath="reports/output",
+        )
     )
     t2 = TargetConfig.model_validate(
-        make_target_dict(name="aoi_02", smb_share="LogsShare", smb_subpath="reports/output")
+        make_target_dict(
+            name="aoi_01",
+            side="BOT",
+            ip="10.10.1.12",
+            smb_share="LogsShare",
+            smb_subpath="reports/output",
+        )
     )
     p1 = t1.build_s3_dest_path(s3)
     p2 = t2.build_s3_dest_path(s3)
-    assert p1 == "plant-raw-logs/prod/line1/aoi_01/LogsShare/reports/output"
-    assert p2 == "plant-raw-logs/prod/line1/aoi_02/LogsShare/reports/output"
+    assert p1 == "plant-raw-logs/prod/line1/TOP/aoi_01/LogsShare/reports/output"
+    assert p2 == "plant-raw-logs/prod/line1/BOT/aoi_01/LogsShare/reports/output"
     assert p1 != p2
+    assert "10.10.1.11" not in p1
+    assert "10.10.1.12" not in p2
     assert t1.build_s3_dest_path(s3, "2026-12-16") == (
-        "plant-raw-logs/prod/line1/aoi_01/LogsShare/reports/output/2026-12-16"
+        "plant-raw-logs/prod/line1/TOP/aoi_01/LogsShare/reports/output/2026-12-16"
     )
 
 
@@ -308,17 +331,54 @@ def test_password_obscured_required_and_masked() -> None:
 
 
 def test_rejects_duplicates_unknown_keys_and_disabled_only() -> None:
-    """Rejects duplicate names, extra keys, and all-disabled targets."""
+    """Rejects duplicate (side, name), extra keys, and all-disabled targets; allows same name on TOP vs BOT."""
     with pytest.raises(ValidationError, match="Duplicate target name"):
         make_app_config(
             targets=[
-                make_target_dict(name="dup"),
-                make_target_dict(name="dup", ip="10.10.1.12"),
+                make_target_dict(name="dup", side="TOP"),
+                make_target_dict(name="dup", side="TOP", ip="10.10.1.12"),
             ]
         )
+
+    cfg_both_sides = make_app_config(
+        targets=[
+            make_target_dict(name="aoi", side="TOP", ip="10.10.1.11"),
+            make_target_dict(name="aoi", side="BOT", ip="10.10.1.12"),
+        ]
+    )
+    assert [(t.side, t.name) for t in cfg_both_sides.targets] == [("TOP", "aoi"), ("BOT", "aoi")]
 
     with pytest.raises(ValidationError):
         AppConfig.model_validate({"unknown_key": 123, "targets": [make_target_dict()]})
 
     with pytest.raises(ValidationError, match="At least one target must be enabled"):
         make_app_config(targets=[make_target_dict(enabled=False)])
+
+
+def test_plant_bay_and_side_mandatory_validation() -> None:
+    """Enforces mandatory plant_name, bay_name, and Literal['TOP', 'BOT'] side."""
+    for missing_field in ("plant_name", "bay_name", "side"):
+        d = make_target_dict()
+        d.pop(missing_field)
+        with pytest.raises(ValidationError):
+            TargetConfig.model_validate(d)
+
+    for bad_loc in ("", "   ", "a/b", r"a\b", ".", "..", "a\nb"):
+        with pytest.raises(ValidationError):
+            TargetConfig.model_validate(make_target_dict(plant_name=bad_loc))
+        with pytest.raises(ValidationError):
+            TargetConfig.model_validate(make_target_dict(bay_name=bad_loc))
+
+    for bad_side in ("BOTTOM", "top", "bot", "", "LEFT"):
+        with pytest.raises(ValidationError):
+            TargetConfig.model_validate(make_target_dict(side=bad_side))
+
+    t_top = TargetConfig.model_validate(
+        make_target_dict(plant_name=" Plant 1 ", bay_name=" Bay A ", side=" TOP ")
+    )
+    assert t_top.plant_name == "Plant 1"
+    assert t_top.bay_name == "Bay A"
+    assert t_top.side == "TOP"
+
+    t_bot = TargetConfig.model_validate(make_target_dict(side="BOT"))
+    assert t_bot.side == "BOT"
