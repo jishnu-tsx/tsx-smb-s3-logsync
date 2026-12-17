@@ -434,3 +434,34 @@ time.sleep(30)
     t.join(timeout=3.0)
     assert not t.is_alive()
     assert result_holder == ["cancelled"]
+
+
+def test_runner_captures_transferred_files_from_json_log() -> None:
+    """Captures copied object paths, sizes, and timestamps from rclone JSON info logs."""
+    code = (
+        "import sys, json\n"
+        "for rec in [\n"
+        "    {'level':'info','msg':'Copied (new)','size':12,'object':'2026/12/17/b1/a.xml','time':'2026-12-17T09:00:00Z'},\n"
+        "    {'level':'info','msg':'Copied (replaced existing)','size':24,'object':'2026/12/17/b1/b.csv','time':'2026-12-17T09:00:01Z'},\n"
+        "    {'level':'info','msg':'Unchanged skipping','object':'2026/12/17/b1/c.xml'},\n"
+        "    {'level':'notice','msg':'stats','stats':{'transfers':2,'bytes':36,'errors':0}},\n"
+        "]:\n"
+        "    sys.stderr.write(json.dumps(rec)+'\\n')\n"
+    )
+    runner = SubprocessRunner()
+    res = runner.execute(
+        _make_python_invocation(code),
+        timeout_sec=10,
+        missing_is_idle=False,
+        shutdown_event=threading.Event(),
+    )
+    assert res.status == "ok"
+    assert res.files_transferred == 2
+    assert len(res.transferred_files) == 2
+    assert res.transferred_files[0] == {
+        "path": "2026/12/17/b1/a.xml",
+        "size": 12,
+        "modified_time": "2026-12-17T09:00:00Z",
+        "action": "Copied (new)",
+    }
+    assert res.transferred_files[1]["action"] == "Copied (replaced existing)"

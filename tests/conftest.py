@@ -17,6 +17,11 @@ def _default_s3_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("S3_PREFIX", "production/line1")
     monkeypatch.setenv("S3_REGION", "ap-south-1")
     for key in (
+        "S3_DEST_PREFIX",
+        "S3_DEST_BUCKET",
+        "S3_DESTINATION_URI",
+        "POST_PROCESS_SCRIPT",
+        "POST_PROCESS_TIMEOUT_SEC",
         "TIMEZONE",
         "SYNC_MAX_AGE",
         "MAX_CONCURRENT_TARGETS",

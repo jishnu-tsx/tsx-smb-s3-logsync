@@ -11,9 +11,9 @@ import subprocess
 import threading
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from pydantic import SecretStr
@@ -377,6 +377,7 @@ class RunResult:
     error_summary: str
     lockout_match: str | None
     raw_stderr_tail: list[str]
+    transferred_files: list[dict[str, Any]] = field(default_factory=list)
 
 
 class SubprocessRunner:
@@ -467,6 +468,7 @@ class SubprocessRunner:
         errors = 0
         error_messages: list[str] = []
         non_missing_error_messages: list[str] = []
+        transferred_files: list[dict[str, Any]] = []
         lockout_match: str | None = None
         live_lockout_event = threading.Event()
         cancelled = False
@@ -510,7 +512,20 @@ class SubprocessRunner:
                         errors = int(stats_obj.get("errors", errors))
 
                 level = str(obj.get("level", "")).lower()
-                if level in ("error", "critical"):
+                if level == "info":
+                    msg = str(obj.get("msg", "") or "")
+                    obj_path = obj.get("object")
+                    if isinstance(obj_path, str) and obj_path and msg.startswith("Copied"):
+                        with stats_lock:
+                            transferred_files.append(
+                                {
+                                    "path": obj_path,
+                                    "size": obj.get("size"),
+                                    "modified_time": obj.get("time"),
+                                    "action": msg,
+                                }
+                            )
+                elif level in ("error", "critical"):
                     msg = str(obj.get("msg", "") or "")
                     err_field = str(obj.get("error", "") or "")
                     err_text = f"{msg} {err_field}".strip()
@@ -581,6 +596,7 @@ class SubprocessRunner:
             final_errors = errors
             final_error_msgs = list(error_messages)
             final_non_missing = list(non_missing_error_messages)
+            final_transferred = list(transferred_files)
 
         error_summary = "; ".join(final_error_msgs)
         if not error_summary and exit_code not in (0, None):
@@ -617,4 +633,5 @@ class SubprocessRunner:
             error_summary=error_summary,
             lockout_match=final_lockout,
             raw_stderr_tail=list(stderr_tail),
+            transferred_files=final_transferred,
         )

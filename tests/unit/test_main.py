@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -432,3 +433,139 @@ def test_cli_missing_secrets_and_missing_files_fail_fast(
         )
         == EXIT_CONFIG_ERROR
     )
+
+
+def test_pending_file_written_before_rclone_and_recovered_after_crash(tmp_path: Path) -> None:
+    """Writes pending file before rclone copy, cleans up on success, and replays after crash."""
+    script_path = tmp_path / "pp.sh"
+    calls_log = tmp_path / "pp_calls.jsonl"
+    # First configure script to fail (simulating crash/death after rclone copy)
+    script_path.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "echo \"$*\" >> " + repr(str(calls_log)) + "\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    script_path.chmod(0o755)
+
+    cfg = make_app_config(
+        global_overrides={
+            "post_process_script": str(script_path),
+            "post_process_timeout_sec": 30,
+        },
+        s3_overrides={
+            "bucket": "plant-raw-logs",
+            "prefix": "temp/jabil",
+            "dest_prefix": "production/plant1/lineA",
+        },
+        targets=[
+            make_target_dict(
+                name="aoi",
+                smb_share="shared",
+                smb_subpath="per_board",
+                max_depth=2,
+            )
+        ],
+        tmp_path=tmp_path,
+    )
+
+    pending_dir = tmp_path / "logs" / "pending"
+    observed_pre_rclone: list[dict] = []
+
+    class _Runner:
+        def terminate_all_active(self, grace_sec: float = 5.0) -> None:
+            pass
+
+        def execute(self, inv, timeout_sec, missing_is_idle, shutdown_event):
+            # Assert pending file ALREADY exists before rclone copy finishes
+            files = sorted(pending_dir.glob("*.json"))
+            assert len(files) == 1
+            data = json.loads(files[0].read_text(encoding="utf-8"))
+            observed_pre_rclone.append(data)
+            res = _ok_result("ok")
+            res.transferred_files = [
+                {
+                    "path": "BOARD_01/img.jpg",
+                    "size": 100,
+                    "modified_time": "2026-12-17T09:00:00Z",
+                    "action": "Copied (new)",
+                }
+            ]
+            return res
+
+    audit = AuditLogger(tmp_path / "logs", "r1", 30, [])
+    sched = SyncScheduler(cfg, _Runner(), audit, CircuitBreaker(), run_once=True)  # type: ignore[arg-type]
+    assert sched.run() == EXIT_OK
+
+    assert len(observed_pre_rclone) == 1
+    pre = observed_pre_rclone[0]
+    assert pre["state"] == "rclone_started"
+    assert pre["temp_source_prefix"] == "temp/jabil/aoi/shared/per_board"
+    assert pre["actual_destination_uri"] == "s3://plant-raw-logs/production/plant1/lineA"
+    assert pre["resolved_final_root"] == "production/plant1/lineA/aoi"
+    assert pre["modified_details"]["modified_after_utc"]
+
+    # Because post-process failed, pending file MUST remain on disk with postprocess_pending
+    leftover = list(pending_dir.glob("*.json"))
+    assert len(leftover) == 1
+    post_data = json.loads(leftover[0].read_text(encoding="utf-8"))
+    assert post_data["state"] == "postprocess_pending"
+    assert post_data["modified_details"]["transferred_files"][0]["s3_key"] == (
+        "temp/jabil/aoi/shared/per_board/BOARD_01/img.jpg"
+    )
+
+    # Fix post-process script and simulate a fresh restart with idle rclone
+    script_path.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "echo \"RECOVER:$*\" >> " + repr(str(calls_log)) + "\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    script_path.chmod(0o755)
+
+    class _IdleRunner:
+        def terminate_all_active(self, grace_sec: float = 5.0) -> None:
+            pass
+
+        def execute(self, inv, timeout_sec, missing_is_idle, shutdown_event):
+            return _ok_result("idle")
+
+    sched2 = SyncScheduler(cfg, _IdleRunner(), audit, CircuitBreaker(), run_once=True)  # type: ignore[arg-type]
+    assert sched2.run() == EXIT_OK
+    assert list(pending_dir.glob("*.json")) == []
+    assert "RECOVER:" in calls_log.read_text(encoding="utf-8")
+
+
+def test_dry_run_skips_pending_files_and_post_process(tmp_path: Path) -> None:
+    """--dry-run must not write pending files or invoke post-process-s3.sh."""
+    marker = tmp_path / "pp_ran"
+    script_path = tmp_path / "pp.sh"
+    script_path.write_text(f"#!/usr/bin/env bash\ntouch {str(marker)!r}\n", encoding="utf-8")
+    script_path.chmod(0o755)
+
+    cfg = make_app_config(
+        global_overrides={"post_process_script": str(script_path)},
+        s3_overrides={
+            "bucket": "plant-raw-logs",
+            "prefix": "temp/jabil",
+            "dest_prefix": "production/plant1",
+        },
+        tmp_path=tmp_path,
+    )
+
+    class _Runner:
+        def terminate_all_active(self, grace_sec: float = 5.0) -> None:
+            pass
+
+        def execute(self, inv, timeout_sec, missing_is_idle, shutdown_event):
+            assert not (tmp_path / "logs" / "pending").exists()
+            return _ok_result("ok")
+
+    audit = AuditLogger(tmp_path / "logs", "r1", 30, [])
+    sched = SyncScheduler(
+        cfg, _Runner(), audit, CircuitBreaker(), dry_run=True, run_once=True  # type: ignore[arg-type]
+    )
+    assert sched.run() == EXIT_OK
+    assert not marker.exists()

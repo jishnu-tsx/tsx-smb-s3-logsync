@@ -339,3 +339,49 @@ def test_rejects_duplicates_unknown_keys_disabled_only_and_collisions() -> None:
     collisions = find_destination_collisions(constructed)
     assert len(collisions) == 1
     assert "S3 destination collision" in collisions[0]
+
+
+def test_s3_dest_prefix_option_a_and_target_final_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """S3_DEST_PREFIX normalizes multi-segment paths, forbids overlap, and resolves machine roots."""
+    monkeypatch.setenv("S3_BUCKET", "plant-raw-logs")
+    monkeypatch.setenv("S3_PREFIX", "/temp/jabil/")
+    monkeypatch.setenv("S3_DEST_PREFIX", "/production/plant1/lineA/")
+
+    s3 = S3Config.from_env()
+    assert s3.prefix == "temp/jabil"
+    assert s3.dest_prefix == "production/plant1/lineA"
+    assert s3.effective_dest_bucket == "plant-raw-logs"
+    assert s3.s3_destination_uri == "s3://plant-raw-logs/production/plant1/lineA"
+
+    t_existing = TargetConfig.model_validate(make_target_dict(name="aoi", max_depth=2))
+    assert t_existing.effective_layout == "board_folders"
+    assert t_existing.build_final_dest_root(s3) == "production/plant1/lineA/aoi"
+
+    t_hier = TargetConfig.model_validate(
+        make_target_dict(
+            name="gpx",
+            max_depth=1,
+            plan_no="P01",
+            bay_no="B02",
+            side="TOP",
+        )
+    )
+    assert t_hier.effective_layout == "files"
+    assert t_hier.build_final_dest_root(s3) == "production/plant1/lineA/P01/B02/TOP/gpx"
+
+    # Overlapping S3_PREFIX and S3_DEST_PREFIX in same bucket must fail
+    monkeypatch.setenv("S3_DEST_PREFIX", "temp/jabil/final")
+    with pytest.raises(ValidationError, match="must not overlap"):
+        S3Config.from_env()
+
+    # Same prefix in a separate S3_DEST_BUCKET is allowed
+    monkeypatch.setenv("S3_DEST_BUCKET", "plant-archive-logs")
+    s3_cross = S3Config.from_env()
+    assert s3_cross.s3_destination_uri == "s3://plant-archive-logs/temp/jabil/final"
+    monkeypatch.delenv("S3_DEST_BUCKET", raising=False)
+
+    # S3_DEST_BUCKET without S3_DEST_PREFIX must fail
+    monkeypatch.delenv("S3_DEST_PREFIX", raising=False)
+    monkeypatch.setenv("S3_DEST_BUCKET", "plant-archive-logs")
+    with pytest.raises(ValidationError, match="S3_DEST_BUCKET requires S3_DEST_PREFIX"):
+        S3Config.from_env()
