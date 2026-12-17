@@ -201,6 +201,10 @@ def test_lockout_detection_and_circuit_breaker() -> None:
         "session setup failed: 0xc000006d",
         "STATUS_ACCOUNT_LOCKED_OUT",
         "NT_STATUS_LOGON_FAILURE",
+        "Failed to create file system for \"src:shared/a\": The attempted logon is invalid. This is either due to a bad username or authentication information.",
+        "The referenced account is currently locked out and may not be logged on to.",
+        "The referenced account is currently disabled and may not be logged on to.",
+        "The user account password has expired.",
     ):
         assert detect_lockout_error(sample, is_error_level=True) is not None
 

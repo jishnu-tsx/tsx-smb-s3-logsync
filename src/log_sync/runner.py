@@ -33,12 +33,21 @@ SMB_NT_LOCKOUT_RE = re.compile(
     r"|STATUS_WRONG_PASSWORD|0xc000006a"
     r"|STATUS_PASSWORD_EXPIRED|0xc0000071"
     r"|STATUS_ACCOUNT_DISABLED|0xc0000072"
-    r"|STATUS_ACCOUNT_RESTRICTION|0xc000006e)",
+    r"|STATUS_ACCOUNT_RESTRICTION|0xc000006e"
+    r"|The attempted logon is invalid"
+    r"|bad username or authentication information"
+    r"|referenced account is currently locked out"
+    r"|referenced account is currently disabled"
+    r"|user account password has expired"
+    r"|user account restriction has prevented successful authentication"
+    r"|value provided as the current password is not correct"
+    r"|not allowed to authenticate to the machine)",
     re.IGNORECASE,
 )
 
 GENERIC_SMB_AUTH_RE = re.compile(
-    r"(?:account\s+(?:is\s+)?locked|logon\s+failure|authentication\s+failed|bad\s+password)",
+    r"(?:account\s+(?:is\s+)?locked|logon\s+failure|authentication\s+failed"
+    r"|bad\s+password|wrong\s+password|invalid\s+password|bad\s+username)",
     re.IGNORECASE,
 )
 

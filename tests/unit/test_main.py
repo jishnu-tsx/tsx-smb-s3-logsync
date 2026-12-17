@@ -189,11 +189,12 @@ def test_scoped_circuit_breaker_domain_vs_local(tmp_path: Path) -> None:
     assert sched_d.run() == EXIT_CIRCUIT_BREAKER
     assert terminated_called.is_set()
 
-    # Case 2: Local account lockout quarantines only local_bad while healthy_pc completes
+    # Case 2: Local account lockout quarantines only local_bad (and siblings sharing creds) while healthy_pc completes
     cfg_local = make_app_config(
         global_overrides={"max_concurrent_targets": 2, "tick_interval_sec": 0.1},
         targets=[
             make_target_dict(name="local_bad", ip="10.10.1.31", domain=None, username="bad"),
+            make_target_dict(name="local_bad_share2", ip="10.10.1.31", domain=None, username="bad", smb_share="OtherShare"),
             make_target_dict(name="healthy_pc", ip="10.10.1.32", domain=None, username="good"),
         ],
         tmp_path=tmp_path / "l",
@@ -206,8 +207,11 @@ def test_scoped_circuit_breaker_domain_vs_local(tmp_path: Path) -> None:
 
         def execute(self, inv, timeout_sec, missing_is_idle, shutdown_event):
             ran.append(inv.dest_uri)
-            if "/local_bad/" in inv.dest_uri:
-                return _ok_result("lockout", lockout_match="0xc000006d")
+            if "/local_bad/" in inv.dest_uri or "/local_bad_share2/" in inv.dest_uri:
+                return _ok_result(
+                    "lockout",
+                    lockout_match="The attempted logon is invalid",
+                )
             return _ok_result("ok")
 
     breaker = CircuitBreaker()
@@ -221,7 +225,10 @@ def test_scoped_circuit_breaker_domain_vs_local(tmp_path: Path) -> None:
     assert sched_l.run() == EXIT_OK
     assert breaker.is_tripped() is False
     assert breaker.is_quarantined(cfg_local.targets[0]) is True
-    assert breaker.is_quarantined(cfg_local.targets[1]) is False
+    assert breaker.is_quarantined(cfg_local.targets[1]) is True
+    assert breaker.is_quarantined(cfg_local.targets[2]) is False
+    # Startup auth canary must quarantine local_bad_share2 after 1 attempt on local_bad
+    assert sum("/local_bad" in u for u in ran) == 1
     assert any("/healthy_pc/" in u for u in ran)
 
 
