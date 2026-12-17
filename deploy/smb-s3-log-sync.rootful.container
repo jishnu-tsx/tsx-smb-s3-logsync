@@ -1,0 +1,28 @@
+[Unit]
+Description=SMB to S3 Log Sync Daemon (Rootful)
+After=network-online.target
+Wants=network-online.target
+# Optional: attach an email/webhook alert unit for exit 20 lockouts:
+# OnFailure=log-sync-alert@%n.service
+
+[Container]
+Image=localhost/smb-s3-log-sync:latest
+ContainerName=smb-s3-log-sync
+EnvironmentFile=/opt/smb-s3-log-sync/.env
+ReadOnly=true
+Tmpfs=/tmp:rw,noexec,nosuid,size=64m
+DropCapability=ALL
+NoNewPrivileges=true
+Volume=/opt/smb-s3-log-sync/config:/app/config:ro,z
+Volume=/opt/smb-s3-log-sync/logs:/app/logs:rw,z
+StopSignal=SIGTERM
+StopTimeout=15
+Exec=--config /app/config/targets.yaml
+
+[Service]
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=10 11 12 20
+
+[Install]
+WantedBy=multi-user.target

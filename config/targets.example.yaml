@@ -1,0 +1,86 @@
+targets:
+  # Example 1: Flat log folder with per-board files (daily_append: false)
+  - name: "spi_line1_01"
+    enabled: true
+    daily_append: false             # Uses scoped ListObjectsV2 + --update --use-server-modtime
+    ip: "10.10.1.11"
+    port: 445
+    domain: "FACTORY"               # AD domain account => auth failure trips global exit 20 breaker
+    username: "svc_logsync"
+    password_obscured: "OBSCURED_RCLONE_PASSWORD_STRING" # Generate via `rclone obscure "<pw>"`
+    smb_share: "LogsShare"
+    smb_subpath: "reports/output"   # Relative path inside share; "" for share root
+    date_format: null               # null => static folder
+    rollover_window_min: 0          # Ignored when date_format is null
+    max_depth: 1                    # 1 = flat folder only; 2 = one subfolder level; null = unlimited
+    file_extensions:                # Exclusive allowlist (case-insensitive, no leading dot)
+      - "xml"
+      - "csv"
+    exclude_patterns: []            # Directory excludes MUST end with "/" or "/**" (prefer "temp/" to prune early)
+    polling_interval_sec: 300
+    max_age: null                   # null => inherits SYNC_MAX_AGE env var
+    min_age: "90s"                  # Stability delay for finished board logs
+    bwlimit: "4M"                   # Bytes/sec (4M = 4 MiB/s = 32 Mbps)
+    transfers: 2
+    checkers: 4                     # Keep 2-4 on live industrial PCs
+    contimeout_sec: 15              #How long till rclone waits to establish a connetion
+    idle_timeout_sec: 60            #If a sync is not started for this long the target will reset
+    timeout_sec: 180                # Hard wall-clock kill timeout per rclone invocation
+
+  # Example 2: Continuously appended daily log file (daily_append: true)
+  - name: "pnp_line1_02"
+    enabled: true
+    daily_append: true              # Uses --no-traverse --s3-upload-cutoff 0 --ignore-size; requires min_age: null
+    ip: "10.10.1.12"
+    port: 445
+    domain: null                    # Local Windows account => bad creds quarantine ONLY this target
+    username: "local_logsync"
+    password_obscured: "OBSCURED_RCLONE_PASSWORD_STRING"
+    smb_share: "DailyLogs"
+    smb_subpath: "output"
+    date_format: "%Y-%m-%d"         # Resolves output/YYYY-MM-DD in TIMEZONE
+    rollover_window_min: 60         # Must satisfy rollover*60 >= polling + min_age + timeout (0 = disabled)
+    max_depth: 1
+    file_extensions:
+      - "txt"
+      - "log"
+    exclude_patterns: []
+    polling_interval_sec: 300
+    max_age: null
+    min_age: null                   # Mandatory null when daily_append: true
+    bwlimit: "4M"
+    transfers: 1
+    checkers: 2
+    contimeout_sec: 15
+    idle_timeout_sec: 60
+    timeout_sec: 180
+
+  # Example 3: Nested per-board subfolder tree (daily_append: false + max_depth: 2 => auto --fast-list)
+  - name: "aoi_line1_03"
+    enabled: true
+    daily_append: false             # max_depth != 1 => automatically adds --fast-list on scoped machine prefix
+    ip: "10.10.1.13"
+    port: 445
+    domain: "FACTORY"
+    username: "svc_logsync"
+    password_obscured: "OBSCURED_RCLONE_PASSWORD_STRING"
+    smb_share: "ArchiveShare"
+    smb_subpath: "data"
+    date_format: "%y/%m"            # Resolves data/YY/MM in TIMEZONE
+    rollover_window_min: 90         # Sweeps previous month for 90 min on day 1 (0 = disabled)
+    max_depth: 2                    # Copies data/YY/MM/<board_folder>/*.jpg
+    file_extensions:
+      - "jpg"
+      - "pgm"
+    exclude_patterns:
+      - "temp/"                     # Trailing "/" prunes SMB directory traversal early
+      - "backup/"
+    polling_interval_sec: 300
+    max_age: null
+    min_age: "10s"                  # Brief delay (or null) for atomic inspection images
+    bwlimit: "4M"
+    transfers: 2
+    checkers: 4
+    contimeout_sec: 15
+    idle_timeout_sec: 60
+    timeout_sec: 240
