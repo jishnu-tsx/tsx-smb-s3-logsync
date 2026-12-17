@@ -33,19 +33,10 @@ from log_sync.config import (
     EXIT_LOCK_HELD,
     EXIT_OK,
     AppConfig,
+    S3Config,
     TargetConfig,
     load_config,
     validate_duration,
-)
-from log_sync.postprocess import (
-    build_post_process_env,
-    create_pending_cycle,
-    list_pending_cycles,
-    mark_postprocess_pending,
-    materialize_config_yaml,
-    remove_pending_cycle,
-    resolve_post_process_script,
-    run_post_process_script,
 )
 from log_sync.runner import (
     CircuitBreaker,
@@ -53,6 +44,35 @@ from log_sync.runner import (
     build_copy_invocation,
     resolve_folder_subpaths,
 )
+
+
+def _write_pending_prefix_file(
+    pending_dir: Path,
+    target: TargetConfig,
+    s3_cfg: S3Config,
+    subpath: str | None,
+) -> Path:
+    """Atomically write the target S3 prefix to a .txt file before running rclone copy."""
+    _, s3_prefix = target.build_s3_dest_path(s3_cfg, subpath).split("/", 1)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    pending_path = pending_dir / f"{stamp}_{target.name}_{uuid.uuid4().hex[:8]}.txt"
+    pending_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=pending_dir,
+        prefix=f".{pending_path.stem}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(f"{s3_prefix}\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, pending_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return pending_path
 
 
 class LockAlreadyHeldError(RuntimeError):
@@ -94,13 +114,6 @@ class SingleInstanceLock:
                 self._fp.close()
                 self._fp = None
 
-    def __enter__(self) -> SingleInstanceLock:
-        self.acquire()
-        return self
-
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        self.release()
-
 
 class SyncScheduler:
     """Per-IP and startup-auth-serialized 24x7 polling scheduler."""
@@ -116,7 +129,6 @@ class SyncScheduler:
         run_once: bool = False,
         max_age_override: str | None = None,
         base_env: Mapping[str, str] | None = None,
-        config_path: Path | None = None,
     ) -> None:
         self.config = config
         self.runner = runner
@@ -126,9 +138,7 @@ class SyncScheduler:
         self.run_once = run_once
         self.max_age_override = max_age_override
         self.base_env = dict(os.environ) if base_env is None else dict(base_env)
-        self.config_path = config_path
         self._pending_dir = Path(self.config.global_.log_dir) / "pending"
-        self._post_process_enabled = self.config.s3.dest_prefix is not None
 
         self.shutdown_event = threading.Event()
         self._state_lock = threading.Lock()
@@ -178,120 +188,15 @@ class SyncScheduler:
                 return False
         return True
 
-    def _resolve_config_file(self) -> tuple[Path, Path | None]:
-        if self.config_path is not None:
-            return (self.config_path, None)
-        tmp_cfg = materialize_config_yaml(self.config, self._pending_dir)
-        return (tmp_cfg, tmp_cfg)
-
-    def _run_pending_file(self, pending_path: Path) -> bool:
-        import json as _json
-
-        try:
-            payload = _json.loads(pending_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            print(
-                f"ERROR: Cannot read pending cycle file '{pending_path}': {exc}",
-                file=sys.stderr,
-            )
-            return False
-
-        target_name = str(payload.get("target_name", "")).strip()
-        temp_source_prefix = str(payload.get("temp_source_prefix", "")).strip()
-        temp_cycle_prefix = str(payload.get("temp_cycle_prefix", "")).strip()
-        if not target_name or not temp_source_prefix:
-            print(
-                f"ERROR: Pending cycle file '{pending_path}' is missing target_name or temp_source_prefix",
-                file=sys.stderr,
-            )
-            return False
-
-        known_targets = {t.name for t in self.config.targets}
-        if target_name not in known_targets:
-            print(
-                f"WARNING: Skipping pending cycle '{pending_path}'; target '{target_name}' not in config.",
-                file=sys.stderr,
-            )
-            return False
-
-        script_path = resolve_post_process_script(self.config.global_)
-        env = build_post_process_env(
-            s3_cfg=self.config.s3,
-            global_cfg=self.config.global_,
-            base_env=self.base_env,
-        )
-        cfg_file, tmp_cfg = self._resolve_config_file()
-        try:
-            pp_res = run_post_process_script(
-                script_path=script_path,
-                config_path=cfg_file,
-                pending_path=pending_path,
-                target_name=target_name,
-                temp_source_prefix=temp_source_prefix,
-                temp_cycle_prefix=temp_cycle_prefix or temp_source_prefix,
-                env=env,
-                timeout_sec=self.config.global_.post_process_timeout_sec,
-                shutdown_event=self.shutdown_event,
-            )
-        finally:
-            if tmp_cfg is not None:
-                tmp_cfg.unlink(missing_ok=True)
-
-        if pp_res.exit_code == 0 and not pp_res.timed_out and not pp_res.cancelled:
-            remove_pending_cycle(pending_path)
-            out_msg = self.audit.redact(pp_res.stdout) if pp_res.stdout else "ok"
-            print(
-                f"INFO: Post-process succeeded for target '{target_name}' "
-                f"({pp_res.duration_sec:.2f}s): {out_msg}",
-                flush=True,
-            )
-            return True
-
-        detail = self.audit.redact(pp_res.stderr or pp_res.stdout or f"exit={pp_res.exit_code}")
-        print(
-            f"ERROR: Post-process failed for target '{target_name}' "
-            f"(pending={pending_path.name}, exit={pp_res.exit_code}, "
-            f"timeout={pp_res.timed_out}, cancelled={pp_res.cancelled}): {detail}",
-            file=sys.stderr,
-        )
-        return False
-
-    def recover_pending_cycles(self, target_name: str | None = None) -> int:
-        """Replay any uncompleted pending-cycle files from previous crashed or failed runs."""
-        import json as _json
-
-        recovered = 0
-        for pending_path in list_pending_cycles(self._pending_dir):
-            if self.shutdown_event.is_set() or self.circuit_breaker.is_tripped():
-                break
-            if target_name is not None:
-                try:
-                    data = _json.loads(pending_path.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    continue
-                if data.get("target_name") != target_name:
-                    continue
-            if self._run_pending_file(pending_path):
-                recovered += 1
-        return recovered
-
     def run(self) -> int:
         """Run the polling scheduler until shutdown, circuit breaker trip, or --once completion."""
         target_names = ", ".join(t.name for t in self._enabled_targets)
-        pp_info = (
-            f"enabled (-> {self.config.s3.s3_destination_uri})"
-            if self._post_process_enabled
-            else "disabled (S3_DEST_PREFIX not set)"
-        )
         print(
             f"INFO: log_sync started targets=[{target_names}] "
             f"dry_run={self.dry_run} once={self.run_once} "
-            f"s3_prefix={self.config.s3.bucket}/{self.config.s3.prefix} "
-            f"post_process={pp_info}",
+            f"s3_prefix={self.config.s3.bucket}/{self.config.s3.prefix}",
             flush=True,
         )
-        if self._post_process_enabled and not self.dry_run:
-            self.recover_pending_cycles()
 
         executor = ThreadPoolExecutor(
             max_workers=self.config.global_.max_concurrent_targets
@@ -365,9 +270,6 @@ class SyncScheduler:
             ):
                 return
 
-            if self._post_process_enabled and not self.dry_run:
-                self.recover_pending_cycles(target_name=target.name)
-
             subpaths = resolve_folder_subpaths(
                 target,
                 datetime.now(timezone.utc),
@@ -381,15 +283,12 @@ class SyncScheduler:
                 if self.circuit_breaker.is_tripped() or self.shutdown_event.is_set():
                     break
 
-                pending_path: Path | None = None
-                if self._post_process_enabled and not self.dry_run:
-                    pending_path = create_pending_cycle(
-                        pending_dir=self._pending_dir,
-                        target=target,
-                        s3_cfg=self.config.s3,
-                        global_cfg=self.config.global_,
-                        subpath=subpath,
-                        max_age_override=self.max_age_override,
+                if not self.dry_run:
+                    _write_pending_prefix_file(
+                        self._pending_dir,
+                        target,
+                        self.config.s3,
+                        subpath,
                     )
 
                 invocation = build_copy_invocation(
@@ -433,27 +332,6 @@ class SyncScheduler:
                     f"bytes={res.bytes_transferred} duration={res.duration_sec:.2f}s{err_note}",
                     flush=True,
                 )
-
-                if pending_path is not None:
-                    nothing_transferred = (
-                        res.status == "idle"
-                        or (
-                            res.status == "ok"
-                            and res.files_transferred == 0
-                            and not res.transferred_files
-                        )
-                        or (
-                            res.status == "lockout"
-                            and res.files_transferred == 0
-                            and not res.transferred_files
-                        )
-                    )
-                    if nothing_transferred:
-                        remove_pending_cycle(pending_path)
-                    else:
-                        mark_postprocess_pending(pending_path, res)
-                        if not self.shutdown_event.is_set():
-                            self._run_pending_file(pending_path)
 
                 if res.status != "idle":
                     all_idle = False
@@ -633,16 +511,6 @@ def main(argv: list[str] | None = None) -> int:
         )
         return EXIT_DEPENDENCY_ERROR
 
-    # 4b. Verify post-process script exists when S3_DEST_PREFIX is configured
-    if cfg.s3.dest_prefix is not None:
-        pp_script = resolve_post_process_script(cfg.global_)
-        if not pp_script.is_file():
-            print(
-                f"ERROR: Post-process script not found: {pp_script}",
-                file=sys.stderr,
-            )
-            return EXIT_DEPENDENCY_ERROR
-
     # 5. Validate-only exits early before checking runtime secrets/locks
     if args.validate_only:
         return EXIT_OK
@@ -674,7 +542,7 @@ def main(argv: list[str] | None = None) -> int:
     for target in cfg.targets:
         if not target.enabled:
             continue
-        secrets_to_redact.append(target.resolve_password_obscured().get_secret_value())
+        secrets_to_redact.append(target.password_obscured.get_secret_value())
 
     # 7. Verify log_dir exists / can be created and is writable
     log_dir = Path(cfg.global_.log_dir)
@@ -716,7 +584,6 @@ def main(argv: list[str] | None = None) -> int:
             run_once=args.once,
             max_age_override=max_age_override,
             base_env=os.environ,
-            config_path=config_path,
         )
         scheduler.install_signal_handlers()
         return scheduler.run()

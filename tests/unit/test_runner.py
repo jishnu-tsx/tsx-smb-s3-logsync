@@ -29,9 +29,6 @@ def _make_python_invocation(code: str) -> RcloneInvocation:
     return RcloneInvocation(
         argv=[sys.executable, "-c", code],
         env=dict(os.environ),
-        redacted_argv=[sys.executable, "-c", "<script>"],
-        source_uri="src:test",
-        dest_uri="dst:bucket/target/test",
         max_age="24h",
         min_age=None,
         daily_append=False,
@@ -143,7 +140,7 @@ def test_mode_aware_command_and_env_builder() -> None:
     assert "--use-server-modtime" not in argv_a
     assert "--fast-list" not in argv_a
     assert "--min-age" not in argv_a
-    assert "/pnp_02/" in inv_a.dest_uri
+    assert "/pnp_02/" in argv_a[3]
     assert "OBSCURED_PW_123" not in " ".join(argv_a)
 
     # Check exact --filter order
@@ -235,7 +232,6 @@ def test_lockout_detection_and_circuit_breaker() -> None:
 
     assert breaker.trip(domain_target, "0xc0000234") is True
     assert breaker.is_tripped() is True
-    assert breaker.trip_info() == ("ad_pc", "0xc0000234")
 
 
 def test_json_stats_warning_filter_and_filename_safety() -> None:

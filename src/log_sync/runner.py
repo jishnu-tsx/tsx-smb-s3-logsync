@@ -118,8 +118,6 @@ class CircuitBreaker:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._global_event = threading.Event()
-        self._global_target: str | None = None
-        self._global_reason: str | None = None
         self._quarantined_creds: dict[
             tuple[str | None, str, str | None], tuple[str, str]
         ] = {}
@@ -132,8 +130,6 @@ class CircuitBreaker:
         with self._lock:
             if target.domain is not None:
                 if not self._global_event.is_set():
-                    self._global_target = target.name
-                    self._global_reason = reason
                     self._global_event.set()
                 return True
             self._quarantined_creds.setdefault(
@@ -149,11 +145,6 @@ class CircuitBreaker:
         """Return True if a local-account target has been quarantined."""
         with self._lock:
             return target.credential_key in self._quarantined_creds
-
-    def trip_info(self) -> tuple[str | None, str | None]:
-        """Return (target_name, reason) for a global breaker trip."""
-        with self._lock:
-            return (self._global_target, self._global_reason)
 
 
 def resolve_folder_subpaths(
@@ -179,12 +170,14 @@ class RcloneInvocation:
 
     argv: list[str]
     env: dict[str, str]
-    redacted_argv: list[str]
-    source_uri: str
-    dest_uri: str
     max_age: str
     min_age: str | None
     daily_append: bool
+
+    @property
+    def redacted_argv(self) -> list[str]:
+        """Expose argv for AuditLogger without duplicating storage."""
+        return self.argv
 
 
 def build_rclone_env(
@@ -193,7 +186,6 @@ def build_rclone_env(
     global_cfg: GlobalConfig,
     base_env: Mapping[str, str],
     password_obscured: SecretStr,
-    env_overrides: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Build a minimal, read-only-rootfs-safe environment for rclone."""
     env: dict[str, str] = {}
@@ -231,8 +223,6 @@ def build_rclone_env(
         env["RCLONE_CONFIG_DST_ENDPOINT"] = s3_cfg.endpoint
         env["RCLONE_CONFIG_DST_FORCE_PATH_STYLE"] = "true"
 
-    if env_overrides:
-        env.update(env_overrides)
     return env
 
 
@@ -243,21 +233,17 @@ def build_copy_invocation(
     resolved_subpath: str | None,
     dry_run: bool,
     base_env: Mapping[str, str],
-    password_obscured: SecretStr | None = None,
     max_age_override: str | None = None,
-    source_override: str | None = None,
-    dest_override: str | None = None,
-    env_overrides: Mapping[str, str] | None = None,
 ) -> RcloneInvocation:
     """Build a verified, mode-aware `rclone copy` invocation."""
-    pw = password_obscured or target.resolve_password_obscured(base_env)
+    pw = target.password_obscured
     src_sub = (
         f"{target.smb_full_path}/{resolved_subpath}"
         if resolved_subpath
         else target.smb_full_path
     )
-    source_uri = source_override or f"src:{src_sub}"
-    dest_uri = dest_override or f"dst:{target.build_s3_dest_path(s3_cfg, resolved_subpath)}"
+    source_uri = f"src:{src_sub}"
+    dest_uri = f"dst:{target.build_s3_dest_path(s3_cfg, resolved_subpath)}"
     eff_max_age = target.effective_max_age(global_cfg, override=max_age_override)
 
     argv: list[str] = [
@@ -339,8 +325,7 @@ def build_copy_invocation(
         assert "--update" in argv and "--use-server-modtime" in argv
         if target.max_depth != 1:
             assert "--fast-list" in argv
-    if dest_override is None:
-        assert f"/{target.name}/" in dest_uri
+    assert f"/{target.name}/" in dest_uri
     assert pw.get_secret_value() not in " ".join(argv)
 
     env = build_rclone_env(
@@ -349,15 +334,11 @@ def build_copy_invocation(
         global_cfg=global_cfg,
         base_env=base_env,
         password_obscured=pw,
-        env_overrides=env_overrides,
     )
 
     return RcloneInvocation(
         argv=argv,
         env=env,
-        redacted_argv=list(argv),
-        source_uri=source_uri,
-        dest_uri=dest_uri,
         max_age=eff_max_age,
         min_age=target.min_age,
         daily_append=target.daily_append,

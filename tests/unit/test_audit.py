@@ -16,9 +16,6 @@ def _make_inv(daily_append: bool = False) -> RcloneInvocation:
     return RcloneInvocation(
         argv=["rclone", "copy", "src:Logs", "dst:bucket/t1/Logs"],
         env={},
-        redacted_argv=["rclone", "copy", "src:Logs", "dst:bucket/t1/Logs"],
-        source_uri="src:Logs",
-        dest_uri="dst:bucket/t1/Logs",
         max_age="24h",
         min_age="90s" if not daily_append else None,
         daily_append=daily_append,

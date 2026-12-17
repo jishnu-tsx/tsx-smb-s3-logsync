@@ -7,7 +7,7 @@ import re
 from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import yaml
@@ -110,7 +110,7 @@ def validate_bwlimit(raw: str) -> str:
 class GlobalConfig(BaseModel):
     """Global daemon settings loaded from environment."""
 
-    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    model_config = ConfigDict(extra="forbid")
 
     timezone: str = "Asia/Kolkata"
     max_age: str = Field(default=None, validate_default=True)  # type: ignore[assignment]
@@ -123,8 +123,6 @@ class GlobalConfig(BaseModel):
     idle_alert_hours: int = Field(default=24, ge=1, le=720)
     rclone_binary: str = "rclone"
     ec2_metadata_disabled: bool = True
-    post_process_script: str | None = None
-    post_process_timeout_sec: int = Field(default=300, ge=10, le=3600)
 
     @field_validator("timezone")
     @classmethod
@@ -142,9 +140,9 @@ class GlobalConfig(BaseModel):
     @classmethod
     def _validate_max_age(cls, v: Any) -> str:
         if v is None:
-            candidate = os.environ.get("SYNC_MAX_AGE", "").strip() or "24h"
+            candidate = "24h"
         elif isinstance(v, str):
-            candidate = v.strip() or os.environ.get("SYNC_MAX_AGE", "").strip() or "24h"
+            candidate = v.strip() or "24h"
         else:
             raise ValueError("SYNC_MAX_AGE must be a duration string or null")
         validated = validate_duration(candidate, allow_zero=False)
@@ -158,16 +156,6 @@ class GlobalConfig(BaseModel):
         if not cleaned:
             raise ValueError("Value must be a non-empty string")
         return cleaned
-
-    @field_validator("post_process_script", mode="before")
-    @classmethod
-    def _validate_post_process_script(cls, v: Any) -> str | None:
-        if v is None:
-            return None
-        if not isinstance(v, str):
-            raise ValueError("POST_PROCESS_SCRIPT must be a string or null")
-        cleaned = v.strip()
-        return cleaned or None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> GlobalConfig:
@@ -185,8 +173,6 @@ class GlobalConfig(BaseModel):
             "IDLE_ALERT_HOURS": "idle_alert_hours",
             "RCLONE_BINARY": "rclone_binary",
             "EC2_METADATA_DISABLED": "ec2_metadata_disabled",
-            "POST_PROCESS_SCRIPT": "post_process_script",
-            "POST_PROCESS_TIMEOUT_SEC": "post_process_timeout_sec",
         }
         kwargs: dict[str, Any] = {}
         for env_key, field_name in env_map.items():
@@ -199,15 +185,13 @@ class GlobalConfig(BaseModel):
 class S3Config(BaseModel):
     """Amazon S3 (or S3-compatible) destination settings loaded from environment."""
 
-    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    model_config = ConfigDict(extra="forbid")
 
     bucket: str
     prefix: str
     region: str = "ap-south-1"
     provider: str = "AWS"
     endpoint: str | None = None
-    dest_bucket: str | None = None
-    dest_prefix: str | None = None
 
     @staticmethod
     def _check_bucket_name(raw: str, env_name: str) -> str:
@@ -221,18 +205,6 @@ class S3Config(BaseModel):
     def _validate_bucket(cls, v: str) -> str:
         return cls._check_bucket_name(v, "S3_BUCKET")
 
-    @field_validator("dest_bucket", mode="before")
-    @classmethod
-    def _validate_dest_bucket(cls, v: Any) -> str | None:
-        if v is None:
-            return None
-        if not isinstance(v, str):
-            raise ValueError("S3_DEST_BUCKET must be a string or null")
-        cleaned = v.strip()
-        if not cleaned:
-            return None
-        return cls._check_bucket_name(cleaned, "S3_DEST_BUCKET")
-
     @field_validator("prefix", mode="before")
     @classmethod
     def _validate_prefix(cls, v: Any) -> str:
@@ -241,16 +213,6 @@ class S3Config(BaseModel):
         norm = normalize_rel_path(v)
         if not norm:
             raise ValueError("S3_PREFIX must not be empty")
-        return norm
-
-    @field_validator("dest_prefix", mode="before")
-    @classmethod
-    def _validate_dest_prefix(cls, v: Any) -> str | None:
-        if v is None:
-            return None
-        norm = normalize_rel_path(v)
-        if not norm:
-            raise ValueError("S3_DEST_PREFIX must not be empty when set")
         return norm
 
     @field_validator("region", "provider")
@@ -271,33 +233,6 @@ class S3Config(BaseModel):
         cleaned = v.strip()
         return cleaned or None
 
-    @model_validator(mode="after")
-    def _validate_destination(self) -> S3Config:
-        if self.dest_bucket is not None and self.dest_prefix is None:
-            raise ValueError("S3_DEST_BUCKET requires S3_DEST_PREFIX")
-        if self.dest_prefix is not None and self.effective_dest_bucket == self.bucket:
-            if (
-                self.prefix == self.dest_prefix
-                or self.prefix.startswith(f"{self.dest_prefix}/")
-                or self.dest_prefix.startswith(f"{self.prefix}/")
-            ):
-                raise ValueError(
-                    "S3_PREFIX and S3_DEST_PREFIX must not overlap in the same bucket"
-                )
-        return self
-
-    @property
-    def effective_dest_bucket(self) -> str:
-        """Return target bucket for post-processed logs, defaulting to S3_BUCKET."""
-        return self.dest_bucket or self.bucket
-
-    @property
-    def s3_destination_uri(self) -> str | None:
-        """Return s3://<bucket>/<dest_prefix> when post-processing destination is configured."""
-        if self.dest_prefix is None:
-            return None
-        return f"s3://{self.effective_dest_bucket}/{self.dest_prefix}"
-
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> S3Config:
         """Build and validate S3Config strictly from environment variables."""
@@ -316,33 +251,19 @@ class S3Config(BaseModel):
         provider = (source.get("S3_PROVIDER") or "AWS").strip() or "AWS"
         endpoint = (source.get("S3_ENDPOINT") or "").strip() or None
 
-        dest_bucket: str | None = (source.get("S3_DEST_BUCKET") or "").strip() or None
-        dest_prefix: str | None = (source.get("S3_DEST_PREFIX") or "").strip() or None
-        dest_uri = (source.get("S3_DESTINATION_URI") or "").strip()
-        if dest_prefix is None and dest_uri:
-            if not dest_uri.startswith("s3://") or "/" not in dest_uri[5:]:
-                raise ValueError(
-                    "S3_DESTINATION_URI must be formatted as s3://<bucket>/<non-empty-prefix>"
-                )
-            uri_bucket, uri_prefix = dest_uri[5:].split("/", 1)
-            dest_bucket = dest_bucket or uri_bucket
-            dest_prefix = uri_prefix
-
         return cls(
             bucket=bucket,
             prefix=source["S3_PREFIX"],
             region=region,
             provider=provider,
             endpoint=endpoint,
-            dest_bucket=dest_bucket,
-            dest_prefix=dest_prefix,
         )
 
 
 class TargetConfig(BaseModel):
     """Per-machine SMB share sync configuration."""
 
-    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    model_config = ConfigDict(extra="forbid")
 
     name: str
     enabled: bool = True
@@ -368,11 +289,6 @@ class TargetConfig(BaseModel):
     contimeout_sec: int = Field(default=15, ge=5, le=120)
     idle_timeout_sec: int = Field(default=60, ge=10, le=600)
     timeout_sec: int = Field(default=180, ge=30, le=3600)
-    plan_no: str | None = None
-    bay_no: str | None = None
-    side: Literal["TOP", "BOT"] | None = None
-    layout: Literal["files", "board_folders"] | None = None
-    date_pattern: str | None = None
 
     @field_validator("name")
     @classmethod
@@ -523,35 +439,6 @@ class TargetConfig(BaseModel):
     def _validate_target_bwlimit(cls, v: Any) -> str:
         return validate_bwlimit(v)
 
-    @field_validator("plan_no", "bay_no", mode="before")
-    @classmethod
-    def _validate_optional_component(cls, v: Any) -> str | None:
-        if v is None:
-            return None
-        if not isinstance(v, str):
-            raise ValueError("Component must be a string or null")
-        cleaned = v.strip()
-        if not cleaned:
-            return None
-        if "/" in cleaned or "\\" in cleaned or cleaned in (".", "..") or any(ord(c) < 32 for c in cleaned):
-            raise ValueError(f"Invalid path component '{v}'")
-        return cleaned
-
-    @field_validator("date_pattern", mode="before")
-    @classmethod
-    def _validate_date_pattern(cls, v: Any) -> str | None:
-        if v is None:
-            return None
-        if not isinstance(v, str):
-            raise ValueError("date_pattern must be a string or null")
-        cleaned = v.strip()
-        if not cleaned:
-            return None
-        if "(?P<date>" not in cleaned:
-            raise ValueError("date_pattern must contain a named '(?P<date>...)' group")
-        re.compile(cleaned)
-        return cleaned
-
     @model_validator(mode="after")
     def _validate_cross_fields(self) -> TargetConfig:
         if self.daily_append and self.min_age is not None:
@@ -589,12 +476,6 @@ class TargetConfig(BaseModel):
             return (self.domain.upper(), self.username.lower(), None)
         return (None, self.username.lower(), self.ip)
 
-    def resolve_password_obscured(
-        self, env: Mapping[str, str] | None = None
-    ) -> SecretStr:
-        """Return the obscured SMB password configured directly on this target."""
-        return self.password_obscured
-
     def effective_max_age(
         self, global_cfg: GlobalConfig, override: str | None = None
     ) -> str:
@@ -608,20 +489,6 @@ class TargetConfig(BaseModel):
         parts = [s3_cfg.prefix, self.name, self.smb_full_path, resolved_subpath]
         joined = "/".join(p for p in parts if p)
         return f"{s3_cfg.bucket}/{joined}"
-
-    @property
-    def effective_layout(self) -> Literal["files", "board_folders"]:
-        """Return explicit layout or infer from max_depth (1 => files, else board_folders)."""
-        if self.layout is not None:
-            return self.layout
-        return "files" if self.max_depth == 1 else "board_folders"
-
-    def build_final_dest_root(self, s3_cfg: S3Config) -> str | None:
-        """Build the post-processed S3 root '<dest_prefix>[/<plan_no>][/<bay_no>][/<side>]/<target.name>'."""
-        if s3_cfg.dest_prefix is None:
-            return None
-        parts = [s3_cfg.dest_prefix, self.plan_no, self.bay_no, self.side, self.name]
-        return "/".join(p for p in parts if p)
 
 
 class AppConfig(BaseModel):
@@ -672,31 +539,7 @@ class AppConfig(BaseModel):
 
         if not any(t.enabled for t in self.targets):
             raise ValueError("At least one target must be enabled")
-
-        collisions = find_destination_collisions(self)
-        if collisions:
-            raise ValueError("; ".join(collisions))
         return self
-
-
-def find_destination_collisions(cfg: AppConfig) -> list[str]:
-    """Detect exact or prefix-overlapping S3 destination paths among enabled targets."""
-    enabled = [t for t in cfg.targets if t.enabled]
-    paths = [(t.name, t.build_s3_dest_path(cfg.s3)) for t in enabled]
-    errors: list[str] = []
-    for i in range(len(paths)):
-        name_a, path_a = paths[i]
-        for j in range(i + 1, len(paths)):
-            name_b, path_b = paths[j]
-            if (
-                path_a == path_b
-                or path_a.startswith(f"{path_b}/")
-                or path_b.startswith(f"{path_a}/")
-            ):
-                errors.append(
-                    f"S3 destination collision between '{name_a}' ({path_a}) and '{name_b}' ({path_b})"
-                )
-    return errors
 
 
 def load_config(path: Path) -> AppConfig:

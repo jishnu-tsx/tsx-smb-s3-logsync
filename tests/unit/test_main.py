@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import signal
@@ -47,17 +46,23 @@ def test_single_instance_lock_truncates_and_blocks_second(tmp_path: Path) -> Non
     lock1 = SingleInstanceLock(lock_path)
     lock2 = SingleInstanceLock(lock_path)
 
-    with lock1:
+    lock1.acquire()
+    try:
         lines = lock_path.read_text(encoding="utf-8").splitlines()
         assert len(lines) == 1
         assert lines[0] == str(os.getpid())
         with pytest.raises(LockAlreadyHeldError):
             lock2.acquire()
+    finally:
+        lock1.release()
 
     # Re-acquiring again truncates rather than appending
-    with lock2:
+    lock2.acquire()
+    try:
         lines_after = lock_path.read_text(encoding="utf-8").splitlines()
         assert len(lines_after) == 1
+    finally:
+        lock2.release()
 
 
 def test_per_ip_serialization_and_configurable_limit(tmp_path: Path) -> None:
@@ -89,7 +94,7 @@ def test_per_ip_serialization_and_configurable_limit(tmp_path: Path) -> None:
             with lock:
                 active += 1
                 max_active = max(max_active, active)
-                order.append(inv.source_uri)
+                order.append(inv.argv[2])
             time.sleep(0.15)
             with lock:
                 active -= 1
@@ -148,7 +153,7 @@ def test_startup_auth_serialization_blocks_second_on_lockout(tmp_path: Path) -> 
             pass
 
         def execute(self, inv, timeout_sec, missing_is_idle, shutdown_event):
-            executed.append(inv.dest_uri)
+            executed.append(inv.argv[3])
             return _ok_result("lockout", lockout_match="STATUS_ACCOUNT_LOCKED_OUT")
 
     audit = AuditLogger(tmp_path / "logs", "r2", 30, [])
@@ -177,7 +182,7 @@ def test_scoped_circuit_breaker_domain_vs_local(tmp_path: Path) -> None:
             terminated_called.set()
 
         def execute(self, inv, timeout_sec, missing_is_idle, shutdown_event):
-            if "/bad_ad/" in inv.dest_uri:
+            if "/bad_ad/" in inv.argv[3]:
                 return _ok_result("lockout", lockout_match="0xc0000234")
             time.sleep(0.2)
             return _ok_result("ok")
@@ -209,8 +214,8 @@ def test_scoped_circuit_breaker_domain_vs_local(tmp_path: Path) -> None:
             pass
 
         def execute(self, inv, timeout_sec, missing_is_idle, shutdown_event):
-            ran.append(inv.dest_uri)
-            if "/local_bad/" in inv.dest_uri or "/local_bad_share2/" in inv.dest_uri:
+            ran.append(inv.argv[3])
+            if "/local_bad/" in inv.argv[3] or "/local_bad_share2/" in inv.argv[3]:
                 return _ok_result(
                     "lockout",
                     lockout_match="The attempted logon is invalid",
@@ -260,7 +265,7 @@ def test_audit_isolation_and_future_done_callback(
             pass
 
         def execute(self, inv, timeout_sec, missing_is_idle, shutdown_event):
-            calls.append(inv.dest_uri)
+            calls.append(inv.argv[3])
             return _ok_result("ok")
 
     class _FailingAudit:
@@ -437,29 +442,12 @@ def test_cli_missing_secrets_and_missing_files_fail_fast(
     )
 
 
-def test_pending_file_written_before_rclone_and_recovered_after_crash(tmp_path: Path) -> None:
-    """Writes pending file before rclone copy, cleans up on success, and replays after crash."""
-    script_path = tmp_path / "pp.sh"
-    calls_log = tmp_path / "pp_calls.jsonl"
-    # First configure script to fail (simulating crash/death after rclone copy)
-    script_path.write_text(
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n"
-        "echo \"$*\" >> " + repr(str(calls_log)) + "\n"
-        "exit 1\n",
-        encoding="utf-8",
-    )
-    script_path.chmod(0o755)
-
+def test_pending_prefix_txt_written_before_rclone_and_retained(tmp_path: Path) -> None:
+    """Writes a .txt file with the target S3 prefix before rclone copy and leaves it on disk."""
     cfg = make_app_config(
-        global_overrides={
-            "post_process_script": str(script_path),
-            "post_process_timeout_sec": 30,
-        },
         s3_overrides={
             "bucket": "plant-raw-logs",
             "prefix": "temp/jabil",
-            "dest_prefix": "production/plant1/lineA",
         },
         targets=[
             make_target_dict(
@@ -473,86 +461,35 @@ def test_pending_file_written_before_rclone_and_recovered_after_crash(tmp_path: 
     )
 
     pending_dir = tmp_path / "logs" / "pending"
-    observed_pre_rclone: list[dict] = []
+    observed_pre_rclone: list[str] = []
 
     class _Runner:
         def terminate_all_active(self, grace_sec: float = 5.0) -> None:
             pass
 
         def execute(self, inv, timeout_sec, missing_is_idle, shutdown_event):
-            # Assert pending file ALREADY exists before rclone copy finishes
-            files = sorted(pending_dir.glob("*.json"))
+            files = sorted(pending_dir.glob("*.txt"))
             assert len(files) == 1
-            data = json.loads(files[0].read_text(encoding="utf-8"))
-            observed_pre_rclone.append(data)
-            res = _ok_result("ok")
-            res.transferred_files = [
-                {
-                    "path": "BOARD_01/img.jpg",
-                    "size": 100,
-                    "modified_time": "2026-12-17T09:00:00Z",
-                    "action": "Copied (new)",
-                }
-            ]
-            return res
+            observed_pre_rclone.append(files[0].read_text(encoding="utf-8"))
+            return _ok_result("ok")
 
     audit = AuditLogger(tmp_path / "logs", "r1", 30, [])
     sched = SyncScheduler(cfg, _Runner(), audit, CircuitBreaker(), run_once=True)  # type: ignore[arg-type]
     assert sched.run() == EXIT_OK
 
-    assert len(observed_pre_rclone) == 1
-    pre = observed_pre_rclone[0]
-    assert pre["state"] == "rclone_started"
-    assert pre["temp_source_prefix"] == "temp/jabil/aoi/shared/per_board"
-    assert pre["actual_destination_uri"] == "s3://plant-raw-logs/production/plant1/lineA"
-    assert pre["resolved_final_root"] == "production/plant1/lineA/aoi"
-    assert pre["modified_details"]["modified_after_utc"]
-
-    # Because post-process failed, pending file MUST remain on disk with postprocess_pending
-    leftover = list(pending_dir.glob("*.json"))
+    expected_prefix = "temp/jabil/aoi/shared/per_board\n"
+    assert observed_pre_rclone == [expected_prefix]
+    leftover = sorted(pending_dir.glob("*.txt"))
     assert len(leftover) == 1
-    post_data = json.loads(leftover[0].read_text(encoding="utf-8"))
-    assert post_data["state"] == "postprocess_pending"
-    assert post_data["modified_details"]["transferred_files"][0]["s3_key"] == (
-        "temp/jabil/aoi/shared/per_board/BOARD_01/img.jpg"
-    )
-
-    # Fix post-process script (intentionally 0o644 non-executable to verify bash invocation)
-    script_path.write_text(
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n"
-        "echo \"RECOVER:$*\" >> " + repr(str(calls_log)) + "\n"
-        "exit 0\n",
-        encoding="utf-8",
-    )
-    script_path.chmod(0o644)
-
-    class _IdleRunner:
-        def terminate_all_active(self, grace_sec: float = 5.0) -> None:
-            pass
-
-        def execute(self, inv, timeout_sec, missing_is_idle, shutdown_event):
-            return _ok_result("idle")
-
-    sched2 = SyncScheduler(cfg, _IdleRunner(), audit, CircuitBreaker(), run_once=True)  # type: ignore[arg-type]
-    assert sched2.run() == EXIT_OK
-    assert list(pending_dir.glob("*.json")) == []
-    assert "RECOVER:" in calls_log.read_text(encoding="utf-8")
+    assert leftover[0].read_text(encoding="utf-8") == expected_prefix
 
 
-def test_dry_run_skips_pending_files_and_post_process(tmp_path: Path) -> None:
-    """--dry-run must not write pending files or invoke post-process-s3.sh."""
-    marker = tmp_path / "pp_ran"
-    script_path = tmp_path / "pp.sh"
-    script_path.write_text(f"#!/usr/bin/env bash\ntouch {str(marker)!r}\n", encoding="utf-8")
-    script_path.chmod(0o755)
-
+def test_dry_run_skips_pending_txt_files(tmp_path: Path) -> None:
+    """--dry-run must not write pending .txt prefix files."""
     cfg = make_app_config(
-        global_overrides={"post_process_script": str(script_path)},
         s3_overrides={
             "bucket": "plant-raw-logs",
             "prefix": "temp/jabil",
-            "dest_prefix": "production/plant1",
         },
         tmp_path=tmp_path,
     )
@@ -570,7 +507,7 @@ def test_dry_run_skips_pending_files_and_post_process(tmp_path: Path) -> None:
         cfg, _Runner(), audit, CircuitBreaker(), dry_run=True, run_once=True  # type: ignore[arg-type]
     )
     assert sched.run() == EXIT_OK
-    assert not marker.exists()
+    assert not (tmp_path / "logs" / "pending").exists()
 
 
 def test_cli_via_envinit_wrapper_decrypts_env_and_fails_fast(tmp_path: Path) -> None:

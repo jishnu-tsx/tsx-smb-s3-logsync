@@ -13,7 +13,12 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from log_sync.config import GlobalConfig, S3Config, TargetConfig
-from log_sync.runner import SubprocessRunner, build_copy_invocation, resolve_folder_subpaths
+from log_sync.runner import (
+    RcloneInvocation,
+    SubprocessRunner,
+    build_copy_invocation,
+    resolve_folder_subpaths,
+)
 from tests.conftest import make_global_dict, make_s3_dict, make_target_dict
 
 pytestmark = pytest.mark.skipif(
@@ -49,18 +54,27 @@ def _run_local_copy(
         resolved_subpath=None,
         dry_run=dry_run,
         base_env=os.environ,
-        source_override=f"src:{src_dir}",
-        dest_override=f"dst:{dst_dir}",
-        env_overrides=_LOCAL_OVERRIDES,
+    )
+    argv = list(inv.argv)
+    argv[2] = f"src:{src_dir}"
+    argv[3] = f"dst:{dst_dir}"
+    env = dict(inv.env)
+    env.update(_LOCAL_OVERRIDES)
+    local_inv = RcloneInvocation(
+        argv=argv,
+        env=env,
+        max_age=inv.max_age,
+        min_age=inv.min_age,
+        daily_append=inv.daily_append,
     )
     runner = SubprocessRunner()
     res = runner.execute(
-        inv,
+        local_inv,
         timeout_sec=30,
         missing_is_idle=missing_is_idle,
         shutdown_event=threading.Event(),
     )
-    return inv, res
+    return local_inv, res
 
 
 def test_e2e_extension_allowlist_nondestructive_and_stats(tmp_path: Path) -> None:

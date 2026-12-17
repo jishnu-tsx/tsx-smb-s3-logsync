@@ -11,7 +11,6 @@ from log_sync.config import (
     AppConfig,
     S3Config,
     TargetConfig,
-    find_destination_collisions,
     load_config,
 )
 from tests.conftest import make_app_config, make_global_dict, make_s3_dict, make_target_dict
@@ -305,11 +304,11 @@ def test_password_obscured_required_and_masked() -> None:
     t_inline = TargetConfig.model_validate(make_target_dict(password_obscured="TOP_SECRET_OBS"))
     assert "TOP_SECRET_OBS" not in repr(t_inline)
     assert "TOP_SECRET_OBS" not in str(t_inline)
-    assert t_inline.resolve_password_obscured().get_secret_value() == "TOP_SECRET_OBS"
+    assert t_inline.password_obscured.get_secret_value() == "TOP_SECRET_OBS"
 
 
-def test_rejects_duplicates_unknown_keys_disabled_only_and_collisions() -> None:
-    """Rejects duplicate names, extra keys, all-disabled targets, and destination collisions."""
+def test_rejects_duplicates_unknown_keys_and_disabled_only() -> None:
+    """Rejects duplicate names, extra keys, and all-disabled targets."""
     with pytest.raises(ValidationError, match="Duplicate target name"):
         make_app_config(
             targets=[
@@ -323,65 +322,3 @@ def test_rejects_duplicates_unknown_keys_disabled_only_and_collisions() -> None:
 
     with pytest.raises(ValidationError, match="At least one target must be enabled"):
         make_app_config(targets=[make_target_dict(enabled=False)])
-
-    # Direct collision detection test using model_construct to verify find_destination_collisions
-    t1 = TargetConfig.model_validate(
-        make_target_dict(name="same_name", smb_share="Logs", smb_subpath="a")
-    )
-    t2 = TargetConfig.model_validate(
-        make_target_dict(name="same_name", smb_share="Logs", smb_subpath="a/b")
-    )
-    constructed = AppConfig.model_construct(
-        global_=make_app_config().global_,
-        s3=make_app_config().s3,
-        targets=[t1, t2],
-    )
-    collisions = find_destination_collisions(constructed)
-    assert len(collisions) == 1
-    assert "S3 destination collision" in collisions[0]
-
-
-def test_s3_dest_prefix_option_a_and_target_final_path(monkeypatch: pytest.MonkeyPatch) -> None:
-    """S3_DEST_PREFIX normalizes multi-segment paths, forbids overlap, and resolves machine roots."""
-    monkeypatch.setenv("S3_BUCKET", "plant-raw-logs")
-    monkeypatch.setenv("S3_PREFIX", "/temp/jabil/")
-    monkeypatch.setenv("S3_DEST_PREFIX", "/production/plant1/lineA/")
-
-    s3 = S3Config.from_env()
-    assert s3.prefix == "temp/jabil"
-    assert s3.dest_prefix == "production/plant1/lineA"
-    assert s3.effective_dest_bucket == "plant-raw-logs"
-    assert s3.s3_destination_uri == "s3://plant-raw-logs/production/plant1/lineA"
-
-    t_existing = TargetConfig.model_validate(make_target_dict(name="aoi", max_depth=2))
-    assert t_existing.effective_layout == "board_folders"
-    assert t_existing.build_final_dest_root(s3) == "production/plant1/lineA/aoi"
-
-    t_hier = TargetConfig.model_validate(
-        make_target_dict(
-            name="gpx",
-            max_depth=1,
-            plan_no="P01",
-            bay_no="B02",
-            side="TOP",
-        )
-    )
-    assert t_hier.effective_layout == "files"
-    assert t_hier.build_final_dest_root(s3) == "production/plant1/lineA/P01/B02/TOP/gpx"
-
-    # Overlapping S3_PREFIX and S3_DEST_PREFIX in same bucket must fail
-    monkeypatch.setenv("S3_DEST_PREFIX", "temp/jabil/final")
-    with pytest.raises(ValidationError, match="must not overlap"):
-        S3Config.from_env()
-
-    # Same prefix in a separate S3_DEST_BUCKET is allowed
-    monkeypatch.setenv("S3_DEST_BUCKET", "plant-archive-logs")
-    s3_cross = S3Config.from_env()
-    assert s3_cross.s3_destination_uri == "s3://plant-archive-logs/temp/jabil/final"
-    monkeypatch.delenv("S3_DEST_BUCKET", raising=False)
-
-    # S3_DEST_BUCKET without S3_DEST_PREFIX must fail
-    monkeypatch.delenv("S3_DEST_PREFIX", raising=False)
-    monkeypatch.setenv("S3_DEST_BUCKET", "plant-archive-logs")
-    with pytest.raises(ValidationError, match="S3_DEST_BUCKET requires S3_DEST_PREFIX"):
-        S3Config.from_env()
