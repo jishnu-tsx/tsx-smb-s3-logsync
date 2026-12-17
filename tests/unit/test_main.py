@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import Future
@@ -515,7 +517,7 @@ def test_pending_file_written_before_rclone_and_recovered_after_crash(tmp_path: 
         "temp/jabil/aoi/shared/per_board/BOARD_01/img.jpg"
     )
 
-    # Fix post-process script and simulate a fresh restart with idle rclone
+    # Fix post-process script (intentionally 0o644 non-executable to verify bash invocation)
     script_path.write_text(
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
@@ -523,7 +525,7 @@ def test_pending_file_written_before_rclone_and_recovered_after_crash(tmp_path: 
         "exit 0\n",
         encoding="utf-8",
     )
-    script_path.chmod(0o755)
+    script_path.chmod(0o644)
 
     class _IdleRunner:
         def terminate_all_active(self, grace_sec: float = 5.0) -> None:
@@ -569,3 +571,148 @@ def test_dry_run_skips_pending_files_and_post_process(tmp_path: Path) -> None:
     )
     assert sched.run() == EXIT_OK
     assert not marker.exists()
+
+
+def test_cli_via_envinit_wrapper_decrypts_env_and_fails_fast(tmp_path: Path) -> None:
+    """CLI invocation through bin/envinit --env-file decrypts AWS/S3 vars before main.py runs."""
+    rclone_bin = shutil.which("rclone")
+    envinit_bin = Path(__file__).resolve().parents[2] / "bin" / "envinit"
+    if rclone_bin is None or not envinit_bin.is_file():
+        pytest.skip("rclone or bin/envinit not available")
+
+    def _encrypt(plain: str, salt: str) -> str:
+        obscured = subprocess.check_output([rclone_bin, "obscure", plain], text=True).strip()
+        return f"{salt}+{obscured}"
+
+    cfg_path = tmp_path / "targets.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "targets": [
+                    make_target_dict(
+                        ip="127.0.0.1",
+                        port=1,
+                        contimeout_sec=5,
+                        timeout_sec=30,
+                        password_obscured="OBSCURED_PW_TEST",
+                    )
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    aws_id = "AKIACLIENVINIT99"
+    aws_secret = "SECRETCLIENVINIT99"
+    s3_bucket = "cli-test-bucket"
+    s3_prefix = "plant/cli1"
+    logs_dir = tmp_path / "logs"
+
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "\n".join(
+            [
+                f"S3_BUCKET={_encrypt(s3_bucket, 's3salt01')}",
+                f"S3_PREFIX={_encrypt(s3_prefix, 's3salt02')}",
+                f"AWS_ACCESS_KEY_ID={_encrypt(aws_id, 'awskey01')}",
+                f"AWS_SECRET_ACCESS_KEY={_encrypt(aws_secret, 'awssec02')}",
+                f"LOCK_FILE={tmp_path / '.sync.lock'}",
+                f"LOG_DIR={logs_dir}",
+                f"RCLONE_BINARY={rclone_bin}",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in (
+            "S3_BUCKET",
+            "S3_PREFIX",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "LOCK_FILE",
+            "LOG_DIR",
+            "RCLONE_BINARY",
+        )
+    }
+
+    proc = subprocess.run(
+        [
+            str(envinit_bin),
+            "--env-file",
+            str(env_path),
+            sys.executable,
+            "-m",
+            "log_sync.main",
+            "--config",
+            str(cfg_path),
+            "--once",
+        ],
+        cwd=tmp_path,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+    assert f"s3_prefix={s3_bucket}/{s3_prefix}" in proc.stdout
+
+    from datetime import datetime, timezone
+
+    now_utc = datetime.now(timezone.utc)
+    csv_text = (logs_dir / f"audit-{now_utc.strftime('%Y-%m')}.csv").read_text(encoding="utf-8")
+    jsonl_text = (logs_dir / "runs" / f"{now_utc.strftime('%Y-%m-%d')}.jsonl").read_text(
+        encoding="utf-8"
+    )
+    for text in (csv_text, jsonl_text):
+        assert aws_id not in text
+        assert aws_secret not in text
+
+    # Missing --env-file fails fast before Python starts
+    proc_missing = subprocess.run(
+        [
+            str(envinit_bin),
+            "--env-file",
+            str(tmp_path / "missing.env"),
+            sys.executable,
+            "-m",
+            "log_sync.main",
+            "--config",
+            str(cfg_path),
+            "--validate-only",
+        ],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_missing.returncode == 1
+    assert "envinit:" in proc_missing.stderr
+
+    # Bad obscured payload fails fast before Python starts
+    bad_env = tmp_path / "bad.env"
+    bad_env.write_text("AWS_SECRET_ACCESS_KEY=salt1234+AAAAAAAAAAAAAAAAAAAAAAAA\n", encoding="utf-8")
+    proc_bad = subprocess.run(
+        [
+            str(envinit_bin),
+            "--env-file",
+            str(bad_env),
+            sys.executable,
+            "-m",
+            "log_sync.main",
+            "--config",
+            str(cfg_path),
+            "--validate-only",
+        ],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_bad.returncode == 1
+    assert "envinit:" in proc_bad.stderr

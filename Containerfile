@@ -1,5 +1,7 @@
 # Stage 1: Official static rclone binary (v1.76.1)
 FROM docker.io/rclone/rclone:1.76.1 AS rclone-bin
+# Copy static envinit wrapper binary (reveals <8-char-salt>+<obscured> env vars in-place on startup)
+COPY --chmod=755 bin/envinit /usr/local/bin/envinit
 
 # Stage 2: Official Mike Farah yq v4 binary
 FROM docker.io/mikefarah/yq:4 AS yq-bin
@@ -17,12 +19,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-        ca-certificates \
-        curl \
-        gzip \
-        tzdata \
-        tini \
-        unzip && \
+    ca-certificates \
+    curl \
+    gzip \
+    tzdata \
+    tini \
+    unzip && \
     arch=$(uname -m) && \
     curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-${arch}.zip" -o /tmp/awscliv2.zip && \
     unzip -q /tmp/awscliv2.zip -d /tmp && \
@@ -32,8 +34,9 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=rclone-bin /usr/local/bin/rclone /usr/local/bin/rclone
+COPY --from=rclone-bin /usr/local/bin/envinit /usr/local/bin/envinit
 COPY --from=yq-bin /usr/bin/yq /usr/local/bin/yq
-RUN rclone --version && aws --version && yq --version
+RUN rclone --version && aws --version && yq --version && /usr/local/bin/envinit true
 
 RUN groupadd --gid 1000 appuser && \
     useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin appuser && \
@@ -53,5 +56,5 @@ USER 1000:1000
 
 VOLUME ["/app/logs"]
 
-ENTRYPOINT ["/usr/bin/tini", "--", "python", "-m", "log_sync.main"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/envinit", "python", "-m", "log_sync.main"]
 CMD ["--config", "/app/config/targets.yaml"]

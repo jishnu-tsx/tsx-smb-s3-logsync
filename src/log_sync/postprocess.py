@@ -284,8 +284,9 @@ def run_post_process_script(
     shutdown_event: threading.Event,
 ) -> PostProcessResult:
     """Run post-process-s3.sh for a single cycle or recovery record."""
+    cmd_prefix = ["bash", str(script_path)] if script_path.suffix == ".sh" else [str(script_path)]
     argv = [
-        str(script_path),
+        *cmd_prefix,
         "--config",
         str(config_path),
         "--target",

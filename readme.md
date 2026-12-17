@@ -8,44 +8,44 @@ Run all commands below from inside [smb-s3-log-sync](file:///mnt/windows/techsta
 
 ---
 
-### 1. Without Podman (Local `.venv` + System `rclone`)
+### 1. Without Podman (Local `.venv` + `bin/envinit` + System `rclone`)
 
 > Requires `rclone` on `PATH` (or `RCLONE_BINARY` set in `.env`). Default `LOCK_FILE=./logs/.sync.lock` and `LOG_DIR=./logs` work both locally and inside Podman (`WORKDIR /app`).
 
 - **Validate config & `rclone` only:**
 
   ```bash
-  .venv/bin/python -m log_sync.main --config config/targets.yaml --env-file .env --validate-only
+  bin/envinit --env-file .env .venv/bin/python -m log_sync.main --config config/targets.yaml --validate-only
   ```
 
 - **With `--dry-run` (single pass, no files uploaded):**
 
   ```bash
-  .venv/bin/python -m log_sync.main --config config/targets.yaml --env-file .env --dry-run --once
+  bin/envinit --env-file .env .venv/bin/python -m log_sync.main --config config/targets.yaml --dry-run --once
   ```
 
 - **With `--dry-run` (continuous 24x7 polling loop):**
 
   ```bash
-  .venv/bin/python -m log_sync.main --config config/targets.yaml --env-file .env --dry-run
+  bin/envinit --env-file .env .venv/bin/python -m log_sync.main --config config/targets.yaml --dry-run
   ```
 
 - **Without `--dry-run` (live single pass):**
 
   ```bash
-  .venv/bin/python -m log_sync.main --config config/targets.yaml --env-file .env --once
+  bin/envinit --env-file .env .venv/bin/python -m log_sync.main --config config/targets.yaml --once
   ```
 
 - **Without `--dry-run` (live 24x7 daemon):**
 
   ```bash
-  .venv/bin/python -m log_sync.main --config config/targets.yaml --env-file .env
+  bin/envinit --env-file .env .venv/bin/python -m log_sync.main --config config/targets.yaml
   ```
 
 - **Manual post-outage backfill (live one-shot with wider `--max-age-override`):**
 
   ```bash
-  .venv/bin/python -m log_sync.main --config config/targets.yaml --env-file .env --once --max-age-override 72h
+  bin/envinit --env-file .env .venv/bin/python -m log_sync.main --config config/targets.yaml --once --max-age-override 72h
   ```
 
 ---

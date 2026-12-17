@@ -481,3 +481,65 @@ def test_7_clean_sigterm_shutdown(container_image: str, tmp_path: Path) -> None:
         assert exit_code == 0, f"Expected clean exit 0, got {exit_code}"
     finally:
         subprocess.run(["podman", "rm", "-f", cid], capture_output=True, check=False)
+
+
+def test_8_encrypted_env_decrypted_by_envinit(
+    container_image: str, tmp_path: Path
+) -> None:
+    """Container entrypoint envinit reveals <8-char-salt>+<obscured> AWS and S3 env vars."""
+    cfg_dir = tmp_path / "config"
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    _write_test_config(cfg_dir, ip="127.0.0.1", port=1, contimeout_sec=5, timeout_sec=30)
+
+    def _obscure_in_container(plain: str, salt: str) -> str:
+        out = subprocess.check_output(
+            [
+                "podman",
+                "run",
+                "--rm",
+                "--entrypoint",
+                "rclone",
+                container_image,
+                "obscure",
+                plain,
+            ],
+            text=True,
+        ).strip()
+        return f"{salt}+{out}"
+
+    aws_id = "AKIADUMMYENCKEY88"
+    aws_secret = "DUMMYSECRETENCKEY88"
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                f"S3_BUCKET={_obscure_in_container('test-bucket', 's3salt01')}",
+                f"S3_PREFIX={_obscure_in_container('plant/line1', 's3salt02')}",
+                f"AWS_ACCESS_KEY_ID={_obscure_in_container(aws_id, 'awskey01')}",
+                f"AWS_SECRET_ACCESS_KEY={_obscure_in_container(aws_secret, 'awssec02')}",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    cmd = [
+        *_hardened_run_args(cfg_dir, logs_dir),
+        "--env-file",
+        str(env_file),
+        container_image,
+        "--config",
+        "/app/config/targets.yaml",
+        "--once",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+    assert "s3_prefix=test-bucket/plant/line1" in proc.stdout
+
+    now_utc = datetime.now(timezone.utc)
+    csv_text = (logs_dir / f"audit-{now_utc.strftime('%Y-%m')}.csv").read_text(encoding="utf-8")
+    jsonl_text = (logs_dir / "runs" / f"{now_utc.strftime('%Y-%m-%d')}.jsonl").read_text(encoding="utf-8")
+    for text in (csv_text, jsonl_text):
+        assert aws_id not in text
+        assert aws_secret not in text

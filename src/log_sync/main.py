@@ -239,6 +239,12 @@ class SyncScheduler:
 
         if pp_res.exit_code == 0 and not pp_res.timed_out and not pp_res.cancelled:
             remove_pending_cycle(pending_path)
+            out_msg = self.audit.redact(pp_res.stdout) if pp_res.stdout else "ok"
+            print(
+                f"INFO: Post-process succeeded for target '{target_name}' "
+                f"({pp_res.duration_sec:.2f}s): {out_msg}",
+                flush=True,
+            )
             return True
 
         detail = self.audit.redact(pp_res.stderr or pp_res.stdout or f"exit={pp_res.exit_code}")
@@ -271,6 +277,19 @@ class SyncScheduler:
 
     def run(self) -> int:
         """Run the polling scheduler until shutdown, circuit breaker trip, or --once completion."""
+        target_names = ", ".join(t.name for t in self._enabled_targets)
+        pp_info = (
+            f"enabled (-> {self.config.s3.s3_destination_uri})"
+            if self._post_process_enabled
+            else "disabled (S3_DEST_PREFIX not set)"
+        )
+        print(
+            f"INFO: log_sync started targets=[{target_names}] "
+            f"dry_run={self.dry_run} once={self.run_once} "
+            f"s3_prefix={self.config.s3.bucket}/{self.config.s3.prefix} "
+            f"post_process={pp_info}",
+            flush=True,
+        )
         if self._post_process_enabled and not self.dry_run:
             self.recover_pending_cycles()
 
@@ -402,6 +421,18 @@ class SyncScheduler:
                         f"ERROR: Failed to write audit log for '{target.name}': {exc}",
                         file=sys.stderr,
                     )
+
+                err_note = (
+                    f" error={self.audit.redact(res.error_summary)}"
+                    if res.error_summary
+                    else ""
+                )
+                print(
+                    f"INFO: target={target.name} folder={folder_resolved} "
+                    f"status={res.status} files={res.files_transferred} "
+                    f"bytes={res.bytes_transferred} duration={res.duration_sec:.2f}s{err_note}",
+                    flush=True,
+                )
 
                 if pending_path is not None:
                     nothing_transferred = (
