@@ -442,8 +442,8 @@ def test_cli_missing_secrets_and_missing_files_fail_fast(
     )
 
 
-def test_pending_prefix_txt_written_before_rclone_and_retained(tmp_path: Path) -> None:
-    """Writes a .txt file with the target S3 prefix before rclone copy and leaves it on disk."""
+def test_manifest_appends_copied_s3_keys_across_runs(tmp_path: Path) -> None:
+    """Appends each copied file's S3 key to pending/manifest.txt across runs, skipping empty copies."""
     cfg = make_app_config(
         s3_overrides={
             "bucket": "plant-raw-logs",
@@ -460,28 +460,41 @@ def test_pending_prefix_txt_written_before_rclone_and_retained(tmp_path: Path) -
         tmp_path=tmp_path,
     )
 
-    pending_dir = tmp_path / "logs" / "pending"
-    observed_pre_rclone: list[str] = []
+    manifest_path = tmp_path / "logs" / "pending" / "manifest.txt"
+    run_counter = 0
 
     class _Runner:
         def terminate_all_active(self, grace_sec: float = 5.0) -> None:
             pass
 
         def execute(self, inv, timeout_sec, missing_is_idle, shutdown_event):
-            files = sorted(pending_dir.glob("*.txt"))
-            assert len(files) == 1
-            observed_pre_rclone.append(files[0].read_text(encoding="utf-8"))
-            return _ok_result("ok")
+            nonlocal run_counter
+            run_counter += 1
+            res = _ok_result("ok")
+            if run_counter == 1:
+                res.transferred_files = [
+                    {"path": "BOARD_01/a.jpg"},
+                    {"path": "/BOARD_01/b.xml"},
+                ]
+            elif run_counter == 2:
+                # 0 files transferred: nothing appended
+                res.files_transferred = 0
+                res.transferred_files = []
+            else:
+                res.transferred_files = [{"path": "BOARD_02/c.jpg"}]
+            return res
 
     audit = AuditLogger(tmp_path / "logs", "r1", 30, [])
-    sched = SyncScheduler(cfg, _Runner(), audit, CircuitBreaker(), run_once=True)  # type: ignore[arg-type]
-    assert sched.run() == EXIT_OK
+    for _ in range(3):
+        sched = SyncScheduler(cfg, _Runner(), audit, CircuitBreaker(), run_once=True)  # type: ignore[arg-type]
+        assert sched.run() == EXIT_OK
 
-    expected_prefix = "temp/jabil/TOP/aoi/shared/per_board\n"
-    assert observed_pre_rclone == [expected_prefix]
-    leftover = sorted(pending_dir.glob("*.txt"))
-    assert len(leftover) == 1
-    assert leftover[0].read_text(encoding="utf-8") == expected_prefix
+    assert manifest_path.is_file()
+    assert manifest_path.read_text(encoding="utf-8").splitlines() == [
+        "temp/jabil/TOP/aoi/shared/per_board/BOARD_01/a.jpg",
+        "temp/jabil/TOP/aoi/shared/per_board/BOARD_01/b.xml",
+        "temp/jabil/TOP/aoi/shared/per_board/BOARD_02/c.jpg",
+    ]
 
 
 def test_scheduler_allows_same_target_name_across_top_and_bot(tmp_path: Path) -> None:
@@ -502,7 +515,9 @@ def test_scheduler_allows_same_target_name_across_top_and_bot(tmp_path: Path) ->
 
         def execute(self, inv, timeout_sec, missing_is_idle, shutdown_event):
             executed_dests.append(inv.argv[3])
-            return _ok_result("ok")
+            res = _ok_result("ok")
+            res.transferred_files = [{"path": "sample.log"}]
+            return res
 
     audit = AuditLogger(tmp_path / "logs", "r_sides", 30, [])
     sched = SyncScheduler(cfg, _Runner(), audit, CircuitBreaker(), run_once=True)  # type: ignore[arg-type]
@@ -511,17 +526,17 @@ def test_scheduler_allows_same_target_name_across_top_and_bot(tmp_path: Path) ->
         "dst:plant-raw-logs/temp/jabil/BOT/aoi/Logs/reports/output",
         "dst:plant-raw-logs/temp/jabil/TOP/aoi/Logs/reports/output",
     ]
-    pending_contents = sorted(
-        p.read_text(encoding="utf-8") for p in (tmp_path / "logs" / "pending").glob("*.txt")
+    manifest_lines = sorted(
+        (tmp_path / "logs" / "pending" / "manifest.txt").read_text(encoding="utf-8").splitlines()
     )
-    assert pending_contents == [
-        "temp/jabil/BOT/aoi/Logs/reports/output\n",
-        "temp/jabil/TOP/aoi/Logs/reports/output\n",
+    assert manifest_lines == [
+        "temp/jabil/BOT/aoi/Logs/reports/output/sample.log",
+        "temp/jabil/TOP/aoi/Logs/reports/output/sample.log",
     ]
 
 
 def test_dry_run_skips_pending_txt_files(tmp_path: Path) -> None:
-    """--dry-run must not write pending .txt prefix files."""
+    """--dry-run must not write pending/manifest.txt."""
     cfg = make_app_config(
         s3_overrides={
             "bucket": "plant-raw-logs",
@@ -535,8 +550,9 @@ def test_dry_run_skips_pending_txt_files(tmp_path: Path) -> None:
             pass
 
         def execute(self, inv, timeout_sec, missing_is_idle, shutdown_event):
-            assert not (tmp_path / "logs" / "pending").exists()
-            return _ok_result("ok")
+            res = _ok_result("ok")
+            res.transferred_files = [{"path": "dry.log"}]
+            return res
 
     audit = AuditLogger(tmp_path / "logs", "r1", 30, [])
     sched = SyncScheduler(
@@ -544,6 +560,83 @@ def test_dry_run_skips_pending_txt_files(tmp_path: Path) -> None:
     )
     assert sched.run() == EXIT_OK
     assert not (tmp_path / "logs" / "pending").exists()
+
+
+def test_inflight_wal_created_before_rclone_and_recovered_on_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WAL marker exists in logs/inflight/ during rclone, is deleted on manifest success, and recovers to RESCAN."""
+    cfg = make_app_config(
+        s3_overrides={"bucket": "plant-raw-logs", "prefix": "temp/jabil"},
+        targets=[
+            make_target_dict(
+                name="aoi",
+                smb_share="shared",
+                smb_subpath="per_board",
+                max_depth=2,
+            )
+        ],
+        tmp_path=tmp_path,
+    )
+    inflight_dir = tmp_path / "logs" / "inflight"
+    manifest_path = tmp_path / "logs" / "pending" / "manifest.txt"
+    observed_inflight: list[str] = []
+
+    class _Runner:
+        def terminate_all_active(self, grace_sec: float = 5.0) -> None:
+            pass
+
+        def execute(self, inv, timeout_sec, missing_is_idle, shutdown_event):
+            markers = sorted(inflight_dir.glob("*.txt"))
+            assert len(markers) == 1
+            observed_inflight.append(markers[0].read_text(encoding="utf-8"))
+            res = _ok_result("ok")
+            res.transferred_files = [{"path": "BOARD_01/img.jpg"}]
+            return res
+
+    audit = AuditLogger(tmp_path / "logs", "r_wal", 30, [])
+    sched = SyncScheduler(cfg, _Runner(), audit, CircuitBreaker(), run_once=True)  # type: ignore[arg-type]
+    assert sched.run() == EXIT_OK
+    assert observed_inflight == ["temp/jabil/TOP/aoi/shared/per_board\n"]
+    assert list(inflight_dir.glob("*.txt")) == []
+    assert manifest_path.read_text(encoding="utf-8").splitlines() == [
+        "temp/jabil/TOP/aoi/shared/per_board/BOARD_01/img.jpg"
+    ]
+
+    # Simulate an abrupt SIGKILL/power-cut leftover marker in logs/inflight/
+    crashed_marker = inflight_dir / "20261218T000000000000Z_TOP_aoi_deadbeef.txt"
+    crashed_marker.write_text("temp/jabil/TOP/aoi/shared/per_board/2026/12/18\n", encoding="utf-8")
+
+    # --dry-run must NOT consume leftover inflight crash markers
+    class _NoopRunner:
+        def terminate_all_active(self, grace_sec: float = 5.0) -> None:
+            pass
+
+        def execute(self, inv, timeout_sec, missing_is_idle, shutdown_event):
+            return _ok_result("idle")
+
+    sched_dry = SyncScheduler(
+        cfg, _NoopRunner(), audit, CircuitBreaker(), dry_run=True, run_once=True  # type: ignore[arg-type]
+    )
+    assert sched_dry.run() == EXIT_OK
+    assert crashed_marker.is_file()
+
+    # Live startup recovery promotes leftover inflight marker into RESCAN line in manifest.txt
+    sched_live = SyncScheduler(
+        cfg, _NoopRunner(), audit, CircuitBreaker(), dry_run=False, run_once=True  # type: ignore[arg-type]
+    )
+    assert sched_live.run() == EXIT_OK
+    assert list(inflight_dir.glob("*.txt")) == []
+    assert manifest_path.read_text(encoding="utf-8").splitlines() == [
+        "temp/jabil/TOP/aoi/shared/per_board/BOARD_01/img.jpg",
+        "RESCAN temp/jabil/TOP/aoi/shared/per_board/2026/12/18",
+    ]
+
+    # If manifest append fails (OSError), inflight marker MUST be retained on disk
+    sched_fail = SyncScheduler(cfg, _Runner(), audit, CircuitBreaker(), run_once=True)  # type: ignore[arg-type]
+    monkeypatch.setattr(sched_fail, "_append_manifest_lines", lambda lines: False)
+    assert sched_fail.run() == EXIT_OK
+    assert len(list(inflight_dir.glob("*.txt"))) == 1
 
 
 def test_cli_via_envinit_wrapper_decrypts_env_and_fails_fast(tmp_path: Path) -> None:
@@ -689,3 +782,214 @@ def test_cli_via_envinit_wrapper_decrypts_env_and_fails_fast(tmp_path: Path) -> 
     )
     assert proc_bad.returncode == 1
     assert "envinit:" in proc_bad.stderr
+
+
+def _parse_kv(path: Path) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        k, v = line.split("=", 1)
+        out[k] = int(v)
+    return out
+
+
+def test_heartbeat_writes_deadlines_and_tracks_audit_health(tmp_path: Path) -> None:
+    """heartbeat.log tracks ts, worker overdue_at (with rollover), active_workers, and audit_ok."""
+    cfg = make_app_config(
+        global_overrides={"tick_interval_sec": 0.1},
+        targets=[
+            make_target_dict(
+                name="rollover_hb",
+                date_format="%Y-%m-%d",
+                rollover_window_min=60,
+                polling_interval_sec=300,
+                min_age="90s",
+                timeout_sec=180,
+            )
+        ],
+        tmp_path=tmp_path,
+    )
+    hb_path = tmp_path / "logs" / "heartbeat.log"
+    seen_during_worker: list[dict[str, int]] = []
+
+    class _Runner:
+        def terminate_all_active(self, grace_sec: float = 5.0) -> None:
+            pass
+
+        def execute(self, inv, timeout_sec, missing_is_idle, shutdown_event):
+            # Force heartbeat write while worker is active to observe deadline
+            sched._write_heartbeat(force=True)
+            seen_during_worker.append(_parse_kv(hb_path))
+            return _ok_result("ok")
+
+    class _FailOnceAudit:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def log_event(self, **kwargs) -> None:
+            self.calls += 1
+            if self.calls == 1:
+                raise OSError("disk full")
+
+    sched = SyncScheduler(
+        cfg,
+        _Runner(),  # type: ignore[arg-type]
+        _FailOnceAudit(),  # type: ignore[arg-type]
+        CircuitBreaker(),
+        run_once=True,
+    )
+    from log_sync import main as main_mod
+
+    orig_resolve = main_mod.resolve_folder_subpaths
+    main_mod.resolve_folder_subpaths = lambda *a, **kw: ["2026-12-17", "2026-12-18"]
+    try:
+        assert sched.run() == EXIT_OK
+    finally:
+        main_mod.resolve_folder_subpaths = orig_resolve
+
+    assert hb_path.is_file()
+
+    # During worker execution across 2 rollover subpaths:
+    # - subpath 1: active_workers == 1, audit_ok == 1, overdue_at reflects 2*(180+30)=420s
+    # - subpath 2: audit_ok == 0 after subpath 1 audit write failed
+    assert len(seen_during_worker) == 2
+    assert seen_during_worker[0]["active_workers"] == 1
+    assert seen_during_worker[0]["audit_ok"] == 1
+    assert 410 <= (seen_during_worker[0]["overdue_at"] - seen_during_worker[0]["ts"]) <= 430
+    assert seen_during_worker[1]["audit_ok"] == 0
+
+    # After subpath 2 succeeded, audit_ok recovers to 1 and active_workers/overdue_at return to 0
+    sched._write_heartbeat(force=True)
+    after = _parse_kv(hb_path)
+    assert after["active_workers"] == 0
+    assert after["overdue_at"] == 0
+    assert after["audit_ok"] == 1
+
+
+def test_all_local_targets_quarantined_exits_circuit_breaker(tmp_path: Path) -> None:
+    """Exits with EXIT_CIRCUIT_BREAKER when all enabled local-account targets are quarantined."""
+    cfg = make_app_config(
+        global_overrides={"tick_interval_sec": 0.1},
+        targets=[
+            make_target_dict(name="local_1", domain=None, ip="10.10.1.31", username="u1"),
+            make_target_dict(name="local_2", domain=None, ip="10.10.1.32", username="u2"),
+        ],
+        tmp_path=tmp_path,
+    )
+
+    class _LockoutRunner:
+        def terminate_all_active(self, grace_sec: float = 5.0) -> None:
+            pass
+
+        def execute(self, inv, timeout_sec, missing_is_idle, shutdown_event):
+            return _ok_result("lockout", lockout_match="0xc000006d")
+
+    audit = AuditLogger(tmp_path / "logs", "r_quar", 30, [])
+    sched = SyncScheduler(
+        cfg,
+        _LockoutRunner(),  # type: ignore[arg-type]
+        audit,
+        CircuitBreaker(),
+        run_once=False,
+    )
+    assert sched.run() == EXIT_CIRCUIT_BREAKER
+
+
+def test_healthcheck_bash_script_lifecycle_and_recovery(tmp_path: Path) -> None:
+    """Healthcheck script gates on systemd active state, counts 3 fails, and triggers podman kill."""
+    script = (
+        Path(__file__).resolve().parents[2]
+        / "deploy"
+        / "smb-s3-log-sync-healthcheck.sh"
+    )
+    if shutil.which("bash") is None:
+        pytest.skip("bash not available")
+
+    app_dir = tmp_path / "app"
+    logs_dir = app_dir / "logs"
+    logs_dir.mkdir(parents=True)
+    state_dir = tmp_path / "state"
+    hc_log = tmp_path / "hc.log"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    podman_calls = tmp_path / "podman_calls.log"
+    svc_state_file = tmp_path / "svc_state"
+    svc_state_file.write_text("active", encoding="utf-8")
+
+    # Use current python PID with backdated stat? Instead use a long-lived child sleep as fake init_pid
+    sleep_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        (bin_dir / "systemctl").write_text(
+            f"#!/usr/bin/env bash\ncat {repr(str(svc_state_file))}\n",
+            encoding="utf-8",
+        )
+        (bin_dir / "systemctl").chmod(0o755)
+        podman_status_file = tmp_path / "podman_status"
+        podman_status_file.write_text("running", encoding="utf-8")
+        (bin_dir / "podman").write_text(
+            "#!/usr/bin/env bash\n"
+            f"echo \"$*\" >> {repr(str(podman_calls))}\n"
+            f"if [[ \"$1\" == inspect && \"$3\" == '{{{{.State.Status}}}}' ]]; then cat {repr(str(podman_status_file))}; exit 0; fi\n"
+            f"if [[ \"$1\" == inspect && \"$3\" == '{{{{.State.Pid}}}}' ]]; then echo {sleep_proc.pid}; exit 0; fi\n"
+            "if [[ \"$1\" == top ]]; then exit 0; fi\n"
+            "if [[ \"$1\" == kill ]]; then exit 0; fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        (bin_dir / "podman").chmod(0o755)
+        # Stub logger as noop so test doesn't emit to host syslog
+        (bin_dir / "logger").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+        (bin_dir / "logger").chmod(0o755)
+
+        env = {
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "APP_DIR": str(app_dir),
+            "STATE_DIR": str(state_dir),
+            "HEALTHCHECK_LOG": str(hc_log),
+            "START_GRACE_SEC": "0",
+            "MAX_FAILS": "3",
+            "MAX_HEARTBEAT_AGE_SEC": "30",
+        }
+
+        hb = logs_dir / "heartbeat.log"
+        now_ts = int(time.time())
+        hb.write_text(
+            f"ts={now_ts}\noverdue_at=0\naudit_ok=1\nactive_workers=0\n",
+            encoding="utf-8",
+        )
+
+        # 1. Healthy pass -> fail_count == 0
+        res_ok = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=False)
+        assert res_ok.returncode == 0, res_ok.stderr
+        assert (state_dir / "fail_count").read_text(encoding="utf-8").strip() == "0"
+
+        # 2. Stale heartbeat -> 3 runs trigger podman kill
+        hb.write_text(
+            f"ts={now_ts - 120}\noverdue_at=0\naudit_ok=1\nactive_workers=0\n",
+            encoding="utf-8",
+        )
+        for expected_fails in ("1", "2"):
+            r = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=False)
+            assert r.returncode == 0
+            assert (state_dir / "fail_count").read_text(encoding="utf-8").strip() == expected_fails
+
+        r3 = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=False)
+        assert r3.returncode == 0
+        assert (state_dir / "fail_count").read_text(encoding="utf-8").strip() == "0"
+        assert "kill smb-s3-log-sync" in podman_calls.read_text(encoding="utf-8")
+
+        # 3. Inactive service resets fails and does not kill
+        svc_state_file.write_text("inactive", encoding="utf-8")
+        r_inact = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=False)
+        assert r_inact.returncode == 0
+        assert (state_dir / "fail_count").read_text(encoding="utf-8").strip() == "0"
+        # 4. Paused container is treated as unhealthy (not ignored as stopped)
+        svc_state_file.write_text("active", encoding="utf-8")
+        podman_status_file.write_text("paused", encoding="utf-8")
+        r_paused = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=False)
+        assert r_paused.returncode == 0
+        assert (state_dir / "fail_count").read_text(encoding="utf-8").strip() == "1"
+        assert "container_paused" in hc_log.read_text(encoding="utf-8")
+    finally:
+        sleep_proc.terminate()
+        sleep_proc.wait(timeout=5)

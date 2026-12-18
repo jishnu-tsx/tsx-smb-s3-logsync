@@ -141,3 +141,15 @@ podman build -f Containerfile -t localhost/smb-s3-log-sync:latest .
 - **Rootless:** install [smb-s3-log-sync.rootless.container](file:///mnt/windows/techstax/codebases/rclone-smb-stripped/final-repo/smb-s3-log-sync/deploy/smb-s3-log-sync.rootless.container) to `~/.config/containers/systemd/smb-s3-log-sync.container` (with `sudo loginctl enable-linger <user>`).
 - **Rootful:** install [smb-s3-log-sync.rootful.container](file:///mnt/windows/techstax/codebases/rclone-smb-stripped/final-repo/smb-s3-log-sync/deploy/smb-s3-log-sync.rootful.container) to `/etc/containers/systemd/smb-s3-log-sync.container` (with `/opt/smb-s3-log-sync/logs` owned by `1000:1000`).
 - To test a Quadlet in dry-run mode temporarily, append `--dry-run` to its `Exec=` line, run `daemon-reload`, and remove `--dry-run` before going live.
+
+#### Option D: Host-Side Heartbeat Health Check (Rootless Container + `root` Cron)
+
+The daemon writes `/app/logs/heartbeat.log` (`ts`, `overdue_at`, `audit_ok`, `active_workers`) every 10s. Install [smb-s3-log-sync-healthcheck.sh](file:///mnt/windows/techstax/codebases/rclone-smb-stripped/final-repo/smb-s3-log-sync/deploy/smb-s3-log-sync-healthcheck.sh) and [smb-s3-log-sync-healthcheck.cron](file:///mnt/windows/techstax/codebases/rclone-smb-stripped/final-repo/smb-s3-log-sync/deploy/smb-s3-log-sync-healthcheck.cron) to run as `root` while querying the rootless container under `PODMAN_USER=logsync` (set `PODMAN_USER=""` for rootful setups) to detect hung schedulers, overdue workers, audit write failures, and zombie `rclone` processes:
+
+```bash
+sudo install -o root -g root -m 0750 deploy/smb-s3-log-sync-healthcheck.sh /usr/local/sbin/smb-s3-log-sync-healthcheck.sh
+sudo install -o root -g root -m 0644 deploy/smb-s3-log-sync-healthcheck.cron /etc/cron.d/smb-s3-log-sync-healthcheck
+sudo touch /var/log/smb-s3-log-sync-healthcheck.log && sudo chmod 0640 /var/log/smb-s3-log-sync-healthcheck.log
+```
+
+Verify the heartbeat file (`cat /opt/smb-s3-log-sync/logs/heartbeat.log`), run `sudo /usr/local/sbin/smb-s3-log-sync-healthcheck.sh` (`fail_count` in `/run/smb-s3-log-sync-healthcheck/fail_count` should stay `0`), and confirm cron execution via `sudo journalctl -u cron -n 20 --no-pager`.

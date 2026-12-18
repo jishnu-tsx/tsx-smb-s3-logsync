@@ -43,7 +43,7 @@ COMMA := ,
 CONTAINER_CONFIG := /app/config/$(patsubst config/%,%,$(CONFIG))
 AWS_MOUNT := $(if $(wildcard $(HOME)/.aws),-v "$(HOME)/.aws:/tmp/.aws:ro$(COMMA)z",)
 
-.PHONY: help setup test build-podman run-cli run-podman stop-cli stop-podman restart-cli restart-podman
+.PHONY: help setup test build-podman run-cli run-podman stop stop-cli stop-podman restart-cli restart-podman
 
 help:
 	@echo "Targets:"
@@ -52,6 +52,7 @@ help:
 	@echo "  build-podman    Build the Podman image ($(IMAGE)) from Containerfile"
 	@echo "  run-cli         Run log_sync locally via $(VENV)"
 	@echo "  run-podman      Run log_sync in Podman (auto-builds image if missing)"
+	@echo "  stop            Force-kill and remove the Podman container ($(CONTAINER_NAME)) if running"
 	@echo "  stop-cli        Gracefully stop a running CLI instance (SIGTERM via lock file PID)"
 	@echo "  stop-podman     Gracefully stop and remove the Podman container ($(CONTAINER_NAME))"
 	@echo "  restart-cli     Cleanly stop running CLI instance and start live (no dry-run)"
@@ -290,6 +291,22 @@ restart-cli:
 run-podman:
 	$(call check_podman_prereqs)
 	$(call launch_podman,$(PODMAN_RUN_DETACH),$(RUN_FLAGS))
+
+stop:
+	@command -v podman >/dev/null 2>&1 || { echo "ERROR: podman not found in PATH." >&2; exit 1; }
+	@if podman container exists "$(CONTAINER_NAME)"; then \
+		status=$$(podman inspect -f '{{.State.Status}}' "$(CONTAINER_NAME)" 2>/dev/null || echo unknown); \
+		if [ "$$status" = "running" ] || [ "$$status" = "paused" ]; then \
+			echo "Killing container '$(CONTAINER_NAME)' (status=$$status)..."; \
+			podman kill "$(CONTAINER_NAME)" >/dev/null 2>&1 || true; \
+		fi; \
+		if podman container exists "$(CONTAINER_NAME)"; then \
+			podman rm -f "$(CONTAINER_NAME)" >/dev/null; \
+		fi; \
+		echo "Container '$(CONTAINER_NAME)' killed and removed."; \
+	else \
+		echo "No container named '$(CONTAINER_NAME)' exists."; \
+	fi
 
 stop-podman:
 	@command -v podman >/dev/null 2>&1 || { echo "ERROR: podman not found in PATH." >&2; exit 1; }

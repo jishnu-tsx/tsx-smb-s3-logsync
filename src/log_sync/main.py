@@ -33,7 +33,6 @@ from log_sync.config import (
     EXIT_LOCK_HELD,
     EXIT_OK,
     AppConfig,
-    S3Config,
     TargetConfig,
     load_config,
     validate_duration,
@@ -44,35 +43,6 @@ from log_sync.runner import (
     build_copy_invocation,
     resolve_folder_subpaths,
 )
-
-
-def _write_pending_prefix_file(
-    pending_dir: Path,
-    target: TargetConfig,
-    s3_cfg: S3Config,
-    subpath: str | None,
-) -> Path:
-    """Atomically write the target S3 prefix to a .txt file before running rclone copy."""
-    _, s3_prefix = target.build_s3_dest_path(s3_cfg, subpath).split("/", 1)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    pending_path = pending_dir / f"{stamp}_{target.side}_{target.name}_{uuid.uuid4().hex[:8]}.txt"
-    pending_dir.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=pending_dir,
-        prefix=f".{pending_path.stem}.",
-        suffix=".tmp",
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(f"{s3_prefix}\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, pending_path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
-    return pending_path
 
 
 class LockAlreadyHeldError(RuntimeError):
@@ -138,7 +108,9 @@ class SyncScheduler:
         self.run_once = run_once
         self.max_age_override = max_age_override
         self.base_env = dict(os.environ) if base_env is None else dict(base_env)
-        self._pending_dir = Path(self.config.global_.log_dir) / "pending"
+        self._manifest_path = Path(self.config.global_.log_dir) / "pending" / "manifest.txt"
+        self._inflight_dir = Path(self.config.global_.log_dir) / "inflight"
+        self._manifest_lock = threading.Lock()
 
         self.shutdown_event = threading.Event()
         self._state_lock = threading.Lock()
@@ -154,6 +126,12 @@ class SyncScheduler:
         self._idle_since: dict[tuple[str, str], float | None] = {}
         self._last_idle_alert: dict[tuple[str, str], float] = {}
         self._completed_once: set[tuple[str, str]] = set()
+        self._heartbeat_path = Path(self.config.global_.log_dir) / "heartbeat.log"
+        self._heartbeat_interval_sec = 10.0
+        self._last_heartbeat_mono = 0.0
+        self._target_deadlines: dict[tuple[str, str], float] = {}
+        self._audit_ok = True
+        self._all_quarantined = False
 
     def _signal_handler(self, signum: int, frame: Any) -> None:
         # Signal handler MUST ONLY set shutdown_event (no locks, I/O, or sleeps).
@@ -188,6 +166,153 @@ class SyncScheduler:
                 return False
         return True
 
+    @staticmethod
+    def _fsync_dir(path: Path) -> None:
+        """Flush directory metadata so newly created/renamed entries survive power loss."""
+        try:
+            dir_fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+    def _write_inflight_marker(
+        self,
+        target: TargetConfig,
+        subpath: str | None,
+    ) -> Path:
+        """Atomically write and fsync a private WAL marker before rclone starts."""
+        _, s3_prefix = target.build_s3_dest_path(self.config.s3, subpath).split("/", 1)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        marker_path = (
+            self._inflight_dir / f"{stamp}_{target.side}_{target.name}_{uuid.uuid4().hex[:8]}.txt"
+        )
+        self._inflight_dir.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=self._inflight_dir,
+            prefix=f".{marker_path.stem}.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(f"{s3_prefix}\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, marker_path)
+            self._fsync_dir(self._inflight_dir)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        return marker_path
+
+    def _append_manifest_lines(self, lines: list[str]) -> bool:
+        """Append lines to pending/manifest.txt with flush + fsync under _manifest_lock."""
+        if not lines:
+            return True
+        payload = "\n".join(lines) + "\n"
+        try:
+            with self._manifest_lock:
+                created_dir = not self._manifest_path.parent.exists()
+                self._manifest_path.parent.mkdir(parents=True, exist_ok=True)
+                with self._manifest_path.open("a", encoding="utf-8") as fh:
+                    fh.write(payload)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                if created_dir:
+                    self._fsync_dir(self._manifest_path.parent)
+            return True
+        except OSError as exc:
+            print(
+                f"ERROR: Failed to write copy manifest '{self._manifest_path}': {exc}",
+                file=sys.stderr,
+            )
+            return False
+
+    def _append_copied_manifest(
+        self,
+        target: TargetConfig,
+        subpath: str | None,
+        transferred_files: list[dict[str, Any]],
+    ) -> bool:
+        """Append each copied file's S3 key to pending/manifest.txt after rclone finishes."""
+        _, s3_prefix = target.build_s3_dest_path(self.config.s3, subpath).split("/", 1)
+        keys: list[str] = []
+        for entry in transferred_files:
+            rel_path = str(entry.get("path", "")).lstrip("/")
+            if rel_path:
+                keys.append(f"{s3_prefix}/{rel_path}")
+        return self._append_manifest_lines(keys)
+
+    def _recover_inflight_markers(self) -> int:
+        """Promote any leftover logs/inflight/ markers from a crashed run into manifest.txt."""
+        if not self._inflight_dir.is_dir():
+            return 0
+        recovered = 0
+        for entry in sorted(self._inflight_dir.iterdir()):
+            if not entry.is_file():
+                continue
+            if entry.name.startswith(".") and entry.suffix == ".tmp":
+                entry.unlink(missing_ok=True)
+                continue
+            if entry.suffix != ".txt" or entry.name.startswith("."):
+                continue
+            try:
+                prefix = entry.read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                print(
+                    f"ERROR: Cannot read inflight marker '{entry}': {exc}",
+                    file=sys.stderr,
+                )
+                continue
+            if not prefix or self._append_manifest_lines([f"RESCAN {prefix}"]):
+                entry.unlink(missing_ok=True)
+                if prefix:
+                    recovered += 1
+        if recovered > 0:
+            self._fsync_dir(self._inflight_dir)
+            print(
+                f"WARNING: Recovered {recovered} crashed inflight cycle(s) as RESCAN entries in {self._manifest_path}",
+                file=sys.stderr,
+            )
+        return recovered
+
+    def _write_heartbeat(self, *, force: bool = False) -> None:
+        now_mono = time.monotonic()
+        if not force and (now_mono - self._last_heartbeat_mono) < (
+            self._heartbeat_interval_sec - 0.5
+        ):
+            return
+        with self._state_lock:
+            overdue_at = (
+                int(min(self._target_deadlines.values()))
+                if self._target_deadlines
+                else 0
+            )
+            active_workers = len(self._target_deadlines)
+            audit_ok = 1 if self._audit_ok else 0
+
+        payload = (
+            f"ts={int(time.time())}\n"
+            f"overdue_at={overdue_at}\n"
+            f"audit_ok={audit_ok}\n"
+            f"active_workers={active_workers}\n"
+        )
+        tmp_path = self._heartbeat_path.with_name(f".{self._heartbeat_path.name}.tmp")
+        try:
+            self._heartbeat_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path.write_text(payload, encoding="utf-8")
+            os.replace(tmp_path, self._heartbeat_path)
+            self._last_heartbeat_mono = now_mono
+        except OSError as exc:
+            tmp_path.unlink(missing_ok=True)
+            print(
+                f"ERROR: Failed to write heartbeat '{self._heartbeat_path}': {exc}",
+                file=sys.stderr,
+            )
+
     def run(self) -> int:
         """Run the polling scheduler until shutdown, circuit breaker trip, or --once completion."""
         target_names = ", ".join(f"{t.side}/{t.name}" for t in self._enabled_targets)
@@ -197,6 +322,9 @@ class SyncScheduler:
             f"s3_prefix={self.config.s3.bucket}/{self.config.s3.prefix}",
             flush=True,
         )
+        self._write_heartbeat(force=True)
+        if not self.dry_run:
+            self._recover_inflight_markers()
 
         executor = ThreadPoolExecutor(
             max_workers=self.config.global_.max_concurrent_targets
@@ -212,6 +340,17 @@ class SyncScheduler:
                     active_count = sum(
                         1 for st in self._schedule.values() if st["is_running"]
                     )
+                    if active_count == 0 and all(
+                        self.circuit_breaker.is_quarantined(t)
+                        for t in self._enabled_targets
+                    ):
+                        print(
+                            "CRITICAL: All enabled targets are quarantined due to auth failures. "
+                            f"Exiting with code {EXIT_CIRCUIT_BREAKER}.",
+                            file=sys.stderr,
+                        )
+                        self._all_quarantined = True
+                        break
                     for target in self._enabled_targets:
                         if active_count >= self.config.global_.max_concurrent_targets:
                             break
@@ -235,6 +374,14 @@ class SyncScheduler:
                             continue
 
                         st["is_running"] = True
+                        subpath_mult = (
+                            2
+                            if (target.date_format and target.rollover_window_min > 0)
+                            else 1
+                        )
+                        self._target_deadlines[target.target_key] = now + subpath_mult * (
+                            target.timeout_sec + 30
+                        )
                         self._active_ip_counts[target.ip] = (
                             self._active_ip_counts.get(target.ip, 0) + 1
                         )
@@ -253,13 +400,14 @@ class SyncScheduler:
                     if self.run_once and self._all_once_finished_unlocked():
                         break
 
+                self._write_heartbeat()
                 self.shutdown_event.wait(timeout=self.config.global_.tick_interval_sec)
         finally:
             if self.circuit_breaker.is_tripped() or self.shutdown_event.is_set():
                 self.runner.terminate_all_active()
             executor.shutdown(wait=True, cancel_futures=True)
 
-        if self.circuit_breaker.is_tripped():
+        if self.circuit_breaker.is_tripped() or self._all_quarantined:
             return EXIT_CIRCUIT_BREAKER
         return EXIT_OK
 
@@ -285,13 +433,9 @@ class SyncScheduler:
                 if self.circuit_breaker.is_tripped() or self.shutdown_event.is_set():
                     break
 
+                inflight_path: Path | None = None
                 if not self.dry_run:
-                    _write_pending_prefix_file(
-                        self._pending_dir,
-                        target,
-                        self.config.s3,
-                        subpath,
-                    )
+                    inflight_path = self._write_inflight_marker(target, subpath)
 
                 invocation = build_copy_invocation(
                     global_cfg=self.config.global_,
@@ -309,6 +453,15 @@ class SyncScheduler:
                     shutdown_event=self.shutdown_event,
                 )
 
+                if not self.dry_run:
+                    manifest_ok = True
+                    if res.transferred_files:
+                        manifest_ok = self._append_copied_manifest(
+                            target, subpath, res.transferred_files
+                        )
+                    if manifest_ok and inflight_path is not None:
+                        inflight_path.unlink(missing_ok=True)
+
                 folder_resolved = subpath if subpath is not None else target.smb_full_path
                 try:
                     self.audit.log_event(
@@ -317,7 +470,11 @@ class SyncScheduler:
                         result=res,
                         invocation=invocation,
                     )
+                    with self._state_lock:
+                        self._audit_ok = True
                 except Exception as exc:
+                    with self._state_lock:
+                        self._audit_ok = False
                     print(
                         f"ERROR: Failed to write audit log for '{target.name}': {exc}",
                         file=sys.stderr,
@@ -384,6 +541,7 @@ class SyncScheduler:
                 self._completed_once.add(tkey)
         finally:
             with self._state_lock:
+                self._target_deadlines.pop(target.target_key, None)
                 self._schedule[target.target_key]["is_running"] = False
                 self._schedule[target.target_key]["next_run_at"] = (
                     time.time() + target.polling_interval_sec
