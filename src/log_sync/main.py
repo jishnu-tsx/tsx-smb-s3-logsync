@@ -130,7 +130,8 @@ class SyncScheduler:
         self._heartbeat_interval_sec = 10.0
         self._last_heartbeat_mono = 0.0
         self._target_deadlines: dict[tuple[str, str], float] = {}
-        self._audit_ok = True
+        self._audit_write_ok = True
+        self._audit_rotate_ok = True
         self._all_quarantined = False
 
     def _signal_handler(self, signum: int, frame: Any) -> None:
@@ -279,6 +280,22 @@ class SyncScheduler:
             )
         return recovered
 
+    def _rotate_audit_logs(self) -> None:
+        rotate_fn = getattr(self.audit, "rotate_if_needed", None)
+        if not callable(rotate_fn):
+            return
+        try:
+            rotate_fn(create_today=True)
+            with self._state_lock:
+                self._audit_rotate_ok = True
+        except Exception as exc:
+            with self._state_lock:
+                self._audit_rotate_ok = False
+            print(
+                f"ERROR: Failed to rotate audit logs: {exc}",
+                file=sys.stderr,
+            )
+
     def _write_heartbeat(self, *, force: bool = False) -> None:
         now_mono = time.monotonic()
         if not force and (now_mono - self._last_heartbeat_mono) < (
@@ -292,7 +309,7 @@ class SyncScheduler:
                 else 0
             )
             active_workers = len(self._target_deadlines)
-            audit_ok = 1 if self._audit_ok else 0
+            audit_ok = 1 if (self._audit_write_ok and self._audit_rotate_ok) else 0
 
         payload = (
             f"ts={int(time.time())}\n"
@@ -322,6 +339,7 @@ class SyncScheduler:
             f"s3_prefix={self.config.s3.bucket}/{self.config.s3.prefix}",
             flush=True,
         )
+        self._rotate_audit_logs()
         self._write_heartbeat(force=True)
         if not self.dry_run:
             self._recover_inflight_markers()
@@ -400,6 +418,7 @@ class SyncScheduler:
                     if self.run_once and self._all_once_finished_unlocked():
                         break
 
+                self._rotate_audit_logs()
                 self._write_heartbeat()
                 self.shutdown_event.wait(timeout=self.config.global_.tick_interval_sec)
         finally:
@@ -471,10 +490,10 @@ class SyncScheduler:
                         invocation=invocation,
                     )
                     with self._state_lock:
-                        self._audit_ok = True
+                        self._audit_write_ok = True
                 except Exception as exc:
                     with self._state_lock:
-                        self._audit_ok = False
+                        self._audit_write_ok = False
                     print(
                         f"ERROR: Failed to write audit log for '{target.name}': {exc}",
                         file=sys.stderr,
@@ -735,6 +754,7 @@ def main(argv: list[str] | None = None) -> int:
             run_id=uuid.uuid4().hex[:12],
             retention_days=cfg.global_.log_retention_days,
             secrets_to_redact=secrets_to_redact,
+            tz_name=cfg.global_.timezone,
         )
         scheduler = SyncScheduler(
             config=cfg,

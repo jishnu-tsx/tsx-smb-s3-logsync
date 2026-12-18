@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import time
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 import pytest
@@ -325,9 +326,9 @@ def test_5_host_log_persistence_truncating_lock_and_redaction(
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
 
-    now_utc = datetime.now(timezone.utc)
-    csv_path = logs_dir / f"audit-{now_utc.strftime('%Y-%m')}.csv"
-    jsonl_path = logs_dir / "runs" / f"{now_utc.strftime('%Y-%m-%d')}.jsonl"
+    now_local = datetime.now(ZoneInfo("Asia/Kolkata"))
+    csv_path = logs_dir / f"audit-{now_local.strftime('%Y-%m-%d')}.csv"
+    jsonl_path = logs_dir / "runs" / f"{now_local.strftime('%Y-%m-%d')}.jsonl"
     lock_path = logs_dir / ".sync.lock"
 
     assert csv_path.is_file()
@@ -540,9 +541,9 @@ def test_8_encrypted_env_decrypted_by_envinit(
     assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
     assert "s3_prefix=test-bucket/plant/line1" in proc.stdout
 
-    now_utc = datetime.now(timezone.utc)
-    csv_text = (logs_dir / f"audit-{now_utc.strftime('%Y-%m')}.csv").read_text(encoding="utf-8")
-    jsonl_text = (logs_dir / "runs" / f"{now_utc.strftime('%Y-%m-%d')}.jsonl").read_text(encoding="utf-8")
+    now_local = datetime.now(ZoneInfo("Asia/Kolkata"))
+    csv_text = (logs_dir / f"audit-{now_local.strftime('%Y-%m-%d')}.csv").read_text(encoding="utf-8")
+    jsonl_text = (logs_dir / "runs" / f"{now_local.strftime('%Y-%m-%d')}.jsonl").read_text(encoding="utf-8")
     for text in (csv_text, jsonl_text):
         assert aws_id not in text
         assert aws_secret not in text

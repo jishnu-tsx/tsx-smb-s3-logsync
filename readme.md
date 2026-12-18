@@ -142,9 +142,11 @@ podman build -f Containerfile -t localhost/smb-s3-log-sync:latest .
 - **Rootful:** install [smb-s3-log-sync.rootful.container](file:///mnt/windows/techstax/codebases/rclone-smb-stripped/final-repo/smb-s3-log-sync/deploy/smb-s3-log-sync.rootful.container) to `/etc/containers/systemd/smb-s3-log-sync.container` (with `/opt/smb-s3-log-sync/logs` owned by `1000:1000`).
 - To test a Quadlet in dry-run mode temporarily, append `--dry-run` to its `Exec=` line, run `daemon-reload`, and remove `--dry-run` before going live.
 
-#### Option D: Host-Side Heartbeat Health Check (Rootless Container + `root` Cron)
+#### Option D: Native `systemd` Service & Host-Side Heartbeat Health Check
 
-The daemon writes `/app/logs/heartbeat.log` (`ts`, `overdue_at`, `audit_ok`, `active_workers`) every 10s. Install [smb-s3-log-sync-healthcheck.sh](file:///mnt/windows/techstax/codebases/rclone-smb-stripped/final-repo/smb-s3-log-sync/deploy/smb-s3-log-sync-healthcheck.sh) and [smb-s3-log-sync-healthcheck.cron](file:///mnt/windows/techstax/codebases/rclone-smb-stripped/final-repo/smb-s3-log-sync/deploy/smb-s3-log-sync-healthcheck.cron) to run as `root` while querying the rootless container under `PODMAN_USER=logsync` (set `PODMAN_USER=""` for rootful setups) to detect hung schedulers, overdue workers, audit write failures, and zombie `rclone` processes:
+Install [smb-s3-log-sync.service](file:///mnt/windows/techstax/codebases/rclone-smb-stripped/final-repo/smb-s3-log-sync/deploy/smb-s3-log-sync.service) (substituting resolved numeric UID/GID from `getent passwd <user>` for numeric usernames such as `4515283`, see [ubuntu-deploy-guide.md](file:///mnt/windows/techstax/codebases/rclone-smb-stripped/final-repo/smb-s3-log-sync/ubuntu-deploy-guide.md)) to `/etc/systemd/system/smb-s3-log-sync.service`.
+
+The daemon writes `<LOG_DIR>/heartbeat.log` (`ts`, `overdue_at`, `audit_ok`, `active_workers`) every 10s. Install [smb-s3-log-sync-healthcheck.sh](file:///mnt/windows/techstax/codebases/rclone-smb-stripped/final-repo/smb-s3-log-sync/deploy/smb-s3-log-sync-healthcheck.sh) and [smb-s3-log-sync-healthcheck.cron](file:///mnt/windows/techstax/codebases/rclone-smb-stripped/final-repo/smb-s3-log-sync/deploy/smb-s3-log-sync-healthcheck.cron) as `root` to detect hung schedulers, stopped processes, overdue workers, audit write/rotation failures, and zombie `rclone` processes:
 
 ```bash
 sudo install -o root -g root -m 0750 deploy/smb-s3-log-sync-healthcheck.sh /usr/local/sbin/smb-s3-log-sync-healthcheck.sh

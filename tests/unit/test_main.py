@@ -728,11 +728,12 @@ def test_cli_via_envinit_wrapper_decrypts_env_and_fails_fast(tmp_path: Path) -> 
     assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
     assert f"s3_prefix={s3_bucket}/{s3_prefix}" in proc.stdout
 
-    from datetime import datetime, timezone
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
 
-    now_utc = datetime.now(timezone.utc)
-    csv_text = (logs_dir / f"audit-{now_utc.strftime('%Y-%m')}.csv").read_text(encoding="utf-8")
-    jsonl_text = (logs_dir / "runs" / f"{now_utc.strftime('%Y-%m-%d')}.jsonl").read_text(
+    now_local = datetime.now(ZoneInfo("Asia/Kolkata"))
+    csv_text = (logs_dir / f"audit-{now_local.strftime('%Y-%m-%d')}.csv").read_text(encoding="utf-8")
+    jsonl_text = (logs_dir / "runs" / f"{now_local.strftime('%Y-%m-%d')}.jsonl").read_text(
         encoding="utf-8"
     )
     for text in (csv_text, jsonl_text):
@@ -895,7 +896,9 @@ def test_all_local_targets_quarantined_exits_circuit_breaker(tmp_path: Path) -> 
 
 
 def test_healthcheck_bash_script_lifecycle_and_recovery(tmp_path: Path) -> None:
-    """Healthcheck script gates on systemd active state, counts 3 fails, and triggers podman kill."""
+    """Native systemd healthcheck gates on active state, counts 3 fails, and triggers SIGKILL."""
+    import signal
+
     script = (
         Path(__file__).resolve().parents[2]
         / "deploy"
@@ -911,31 +914,22 @@ def test_healthcheck_bash_script_lifecycle_and_recovery(tmp_path: Path) -> None:
     hc_log = tmp_path / "hc.log"
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    podman_calls = tmp_path / "podman_calls.log"
+    systemctl_calls = tmp_path / "systemctl_calls.log"
     svc_state_file = tmp_path / "svc_state"
     svc_state_file.write_text("active", encoding="utf-8")
 
-    # Use current python PID with backdated stat? Instead use a long-lived child sleep as fake init_pid
     sleep_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     try:
         (bin_dir / "systemctl").write_text(
-            f"#!/usr/bin/env bash\ncat {repr(str(svc_state_file))}\n",
-            encoding="utf-8",
-        )
-        (bin_dir / "systemctl").chmod(0o755)
-        podman_status_file = tmp_path / "podman_status"
-        podman_status_file.write_text("running", encoding="utf-8")
-        (bin_dir / "podman").write_text(
             "#!/usr/bin/env bash\n"
-            f"echo \"$*\" >> {repr(str(podman_calls))}\n"
-            f"if [[ \"$1\" == inspect && \"$3\" == '{{{{.State.Status}}}}' ]]; then cat {repr(str(podman_status_file))}; exit 0; fi\n"
-            f"if [[ \"$1\" == inspect && \"$3\" == '{{{{.State.Pid}}}}' ]]; then echo {sleep_proc.pid}; exit 0; fi\n"
-            "if [[ \"$1\" == top ]]; then exit 0; fi\n"
+            f"echo \"$*\" >> {repr(str(systemctl_calls))}\n"
+            f"if [[ \"$1\" == is-active ]]; then cat {repr(str(svc_state_file))}; exit 0; fi\n"
+            f"if [[ \"$1\" == show ]]; then echo {sleep_proc.pid}; exit 0; fi\n"
             "if [[ \"$1\" == kill ]]; then exit 0; fi\n"
             "exit 0\n",
             encoding="utf-8",
         )
-        (bin_dir / "podman").chmod(0o755)
+        (bin_dir / "systemctl").chmod(0o755)
         # Stub logger as noop so test doesn't emit to host syslog
         (bin_dir / "logger").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
         (bin_dir / "logger").chmod(0o755)
@@ -963,7 +957,7 @@ def test_healthcheck_bash_script_lifecycle_and_recovery(tmp_path: Path) -> None:
         assert res_ok.returncode == 0, res_ok.stderr
         assert (state_dir / "fail_count").read_text(encoding="utf-8").strip() == "0"
 
-        # 2. Stale heartbeat -> 3 runs trigger podman kill
+        # 2. Stale heartbeat -> 3 runs trigger systemctl kill --kill-who=all -s SIGKILL
         hb.write_text(
             f"ts={now_ts - 120}\noverdue_at=0\naudit_ok=1\nactive_workers=0\n",
             encoding="utf-8",
@@ -976,20 +970,76 @@ def test_healthcheck_bash_script_lifecycle_and_recovery(tmp_path: Path) -> None:
         r3 = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=False)
         assert r3.returncode == 0
         assert (state_dir / "fail_count").read_text(encoding="utf-8").strip() == "0"
-        assert "kill smb-s3-log-sync" in podman_calls.read_text(encoding="utf-8")
+        assert "kill --kill-who=all -s SIGKILL smb-s3-log-sync.service" in systemctl_calls.read_text(
+            encoding="utf-8"
+        )
 
         # 3. Inactive service resets fails and does not kill
         svc_state_file.write_text("inactive", encoding="utf-8")
         r_inact = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=False)
         assert r_inact.returncode == 0
         assert (state_dir / "fail_count").read_text(encoding="utf-8").strip() == "0"
-        # 4. Paused container is treated as unhealthy (not ignored as stopped)
+
+        # 4. Stopped main process (SIGSTOP / T state) is detected as unhealthy
         svc_state_file.write_text("active", encoding="utf-8")
-        podman_status_file.write_text("paused", encoding="utf-8")
-        r_paused = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=False)
-        assert r_paused.returncode == 0
+        hb.write_text(
+            f"ts={int(time.time())}\noverdue_at=0\naudit_ok=1\nactive_workers=0\n",
+            encoding="utf-8",
+        )
+        sleep_proc.send_signal(signal.SIGSTOP)
+        r_stopped = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=False)
+        assert r_stopped.returncode == 0
         assert (state_dir / "fail_count").read_text(encoding="utf-8").strip() == "1"
-        assert "container_paused" in hc_log.read_text(encoding="utf-8")
+        assert "main_process_stopped" in hc_log.read_text(encoding="utf-8")
     finally:
-        sleep_proc.terminate()
+        sleep_proc.kill()
         sleep_proc.wait(timeout=5)
+
+
+def test_scheduler_triggers_daily_log_rotation(tmp_path: Path) -> None:
+    """SyncScheduler rotates prior-day logs into a zip archive and creates today's files on startup."""
+    import zipfile
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    logs_dir = tmp_path / "logs"
+    runs_dir = logs_dir / "runs"
+    runs_dir.mkdir(parents=True)
+
+    cfg = make_app_config(
+        global_overrides={"log_dir": str(logs_dir), "log_retention_days": 30},
+        targets=[make_target_dict(name="t1")],
+        tmp_path=tmp_path,
+    )
+    tz = ZoneInfo(cfg.global_.timezone)
+    today_date = datetime.now(tz).date()
+    yday_str = (today_date - timedelta(days=1)).strftime("%Y-%m-%d")
+    today_str = today_date.strftime("%Y-%m-%d")
+
+    class _Runner:
+        def terminate_all_active(self, grace_sec: float = 5.0) -> None:
+            pass
+
+        def execute(self, inv, timeout_sec, missing_is_idle, shutdown_event):
+            return _ok_result("ok")
+
+    audit = AuditLogger(logs_dir, "r_rot", 30, [], tz_name=cfg.global_.timezone)
+
+    # Simulate yesterday's unarchived logs present when SyncScheduler starts its loop
+    yday_csv = logs_dir / f"audit-{yday_str}.csv"
+    yday_jsonl = runs_dir / f"{yday_str}.jsonl"
+    yday_csv.write_text(f"timestamp_utc,run_id\n{yday_str}T00:00:00Z,old\n", encoding="utf-8")
+    yday_jsonl.write_text('{"run_id": "old"}\n', encoding="utf-8")
+
+    sched = SyncScheduler(cfg, _Runner(), audit, CircuitBreaker(), run_once=True)  # type: ignore[arg-type]
+    assert sched.run() == EXIT_OK
+
+    zip_path = logs_dir / f"audit-{yday_str}.zip"
+    assert zip_path.is_file()
+    assert not yday_csv.exists()
+    assert not yday_jsonl.exists()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        assert sorted(zf.namelist()) == [f"{yday_str}.jsonl", f"audit-{yday_str}.csv"]
+
+    assert (logs_dir / f"audit-{today_str}.csv").is_file()
+    assert (runs_dir / f"{today_str}.jsonl").is_file()

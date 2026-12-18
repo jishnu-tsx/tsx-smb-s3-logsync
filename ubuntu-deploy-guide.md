@@ -1,137 +1,113 @@
-# Production Deployment Guide — Fresh Ubuntu Server (Rootless Podman + Root Healthcheck)
+# Production Deployment Guide — Fresh Ubuntu Server (Native `systemd` + Numeric Username `4515283`)
 
-Step-by-step guide to deploy `smb-s3-log-sync` cleanly on a fresh Ubuntu Server (24.04 LTS+ recommended for native Podman Quadlet support) running the container **rootlessly** under a dedicated unprivileged user (`logsync`), with hardened read-only containers, obscured secrets (`envinit`), `systemd --user` auto-restart (with boot lingering), and the **host-side heartbeat monitor running as `root` via `/etc/cron.d`**.
+Step-by-step guide to deploy `smb-s3-log-sync` natively on Ubuntu Server (24.04 LTS+ recommended) **without Podman**, running under Linux user **`4515283`** with `systemd` sandboxing, `bin/envinit` in-memory secret reveal, daily zip-archived audit logs, automatic boot/failure recovery, and the `root`-run cron healthcheck.
 
 ---
 
-## 1. Host Prerequisites, Service User & OS Hardening
+## 1. Host Prerequisites, Numeric Username (`4515283`) & Time Sync
 
-### 1.1 Install Required Packages & Verify Time Sync
+### 1.1 Install OS Packages & Official `rclone`
 
-Rootless user Quadlet (`~/.config/containers/systemd/*.container`) requires **Podman >= 4.4** (included in Ubuntu 24.04 LTS) plus rootless user-namespace/network helpers and `dbus-user-session`.
+`pyproject.toml` requires **Python >= 3.11** (Ubuntu 24.04 ships Python 3.12). Install the official `rclone` release rather than an outdated distro `apt` package so SMB support and `rclone reveal` match `Containerfile` (`v1.76.1`).
 
 ```bash
 sudo apt-get update && sudo apt-get upgrade -y
-sudo apt-get install -y podman uidmap slirp4netns dbus-user-session ca-certificates cron logrotate chrony
-podman --version        # Must be >= 4.4 for Quadlet
+sudo apt-get install -y python3 python3-venv python3-pip curl unzip ca-certificates cron logrotate chrony
+
+# Install official rclone (amd64; use linux-arm64 on ARM servers)
+curl -fsSLO https://downloads.rclone.org/v1.76.1/rclone-v1.76.1-linux-amd64.zip
+unzip -q rclone-v1.76.1-linux-amd64.zip
+sudo install -o root -g root -m 0755 rclone-v1.76.1-linux-amd64/rclone /usr/local/bin/rclone
+rm -rf rclone-v1.76.1-linux-amd64 rclone-v1.76.1-linux-amd64.zip
+
+rclone --version
+python3 --version
 systemctl status chrony --no-pager
 timedatectl status      # Confirm "System clock synchronized: yes" (required for AWS SigV4 & rollover windows)
 ```
 
-### 1.2 Create the Dedicated Rootless User (`logsync`) & Enable Linger
+*(On ARM64 servers, also rebuild `bin/envinit` from `../envinit` with `cargo build --release` before copying to `/opt/smb-s3-log-sync/bin/envinit`.)*
 
-Run the container under a dedicated unprivileged account (`logsync`) rather than `root`, while enabling `systemd` linger so `logsync`'s user services start automatically on server boot and survive user logout.
+### 1.2 Resolve Numeric Username (`4515283`) Safely
+
+> **Why special handling is required for `4515283`:**
+> - `chown 4515283:...` treats an all-digit name as a **numeric UID**, NOT a username lookup (which breaks permissions if `4515283`'s real UID is e.g. `1001` or an AD-mapped UID).
+> - `systemd`'s `User=4515283` also interprets all-digit values as a **numeric UID**, not a username lookup.
+> - `useradd` rejects all-digit usernames unless `--badname` is passed.
+
+Run this in your shell session to verify (or create) user `4515283` and resolve its exact numeric `SVC_UID` / `SVC_GID`:
 
 ```bash
-sudo useradd --create-home --shell /bin/bash logsync
+SVC_USER="4515283"
 
-# Verify subordinate UID/GID ranges exist for rootless Podman
-grep '^logsync:' /etc/subuid /etc/subgid
-# If either line is missing, allocate a range:
-# sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 logsync
+# Check if username "4515283" already exists (match column 1 exactly, never match by UID)
+if ! getent passwd "$SVC_USER" | awk -F: -v u="$SVC_USER" '$1 == u {found=1} END {exit !found}'; then
+  sudo useradd --system --create-home --shell /usr/sbin/nologin --badname "$SVC_USER"
+fi
 
-# Required so systemd --user starts at boot without an interactive SSH login
-sudo loginctl enable-linger logsync
-loginctl show-user logsync -p Linger   # Expected: Linger=yes
+SVC_UID=$(getent passwd "$SVC_USER" | awk -F: -v u="$SVC_USER" '$1 == u {print $3; exit}')
+SVC_GID=$(getent passwd "$SVC_USER" | awk -F: -v u="$SVC_USER" '$1 == u {print $4; exit}')
+echo "Resolved username=${SVC_USER} -> SVC_UID=${SVC_UID} SVC_GID=${SVC_GID}"
 ```
 
-Wait a few seconds (or verify `/run/user/$(id -u logsync)/bus` exists) before running `systemctl --user` commands for `logsync`.
+Confirm both `SVC_UID` and `SVC_GID` printed valid numbers before continuing. Throughout this guide, `chown "${SVC_UID}:${SVC_GID}"` and `sudo -H -u "#${SVC_UID}" -g "#${SVC_GID}"` are completely immune to numeric-username ambiguity.
 
 ### 1.3 Verify Network Connectivity
 
-From the Ubuntu host, confirm reachability to:
-
 - Each factory machine's SMB port (`445/tcp`):
-
   ```bash
   nc -zv -w 3 10.10.1.11 445
   ```
-
 - S3 endpoint (`443/tcp` or custom `S3_ENDPOINT`):
-
   ```bash
   curl -I --max-time 5 https://s3.ap-south-1.amazonaws.com
   ```
 
 ---
 
-## 2. Create Production Directory Layout (`/opt/smb-s3-log-sync`)
+## 2. Install Application & Virtualenv under `/opt/smb-s3-log-sync`
 
-Keep application runtime files isolated under `/opt/smb-s3-log-sync` (owned by `logsync:logsync`) and host-admin healthcheck scripts/logs in standard FHS locations (`/usr/local/sbin`, `/etc/cron.d`, `/run`, `/var/log`).
-
-Because `deploy/smb-s3-log-sync.rootless.container` sets `UserNS=keep-id:uid=1000,gid=1000`, host UID/GID of `logsync` maps cleanly to UID/GID `1000` inside the container (matching `USER 1000:1000` in `Containerfile`).
+Keep runtime files in `/opt/smb-s3-log-sync` (not under `/home/4515283`) so `systemd`'s `ProtectHome=true` and `ProtectSystem=strict` hardening work cleanly without blocking `logs/` or Python imports.
 
 ```bash
 sudo mkdir -p /opt/smb-s3-log-sync/{config,logs}
-sudo chown -R logsync:logsync /opt/smb-s3-log-sync
+
+# Copy smb-s3-log-sync source tree into /opt/smb-s3-log-sync
+# (from your cloned repo directory, e.g. /tmp/repo/smb-s3-log-sync)
+sudo cp -a /path/to/repo/smb-s3-log-sync/. /opt/smb-s3-log-sync/
+
+# Create virtualenv and install package as user 4515283 (via numeric #UID/#GID)
+sudo chown -R "${SVC_UID}:${SVC_GID}" /opt/smb-s3-log-sync
+sudo -H -u "#${SVC_UID}" -g "#${SVC_GID}" python3 -m venv /opt/smb-s3-log-sync/.venv
+sudo -H -u "#${SVC_UID}" -g "#${SVC_GID}" /opt/smb-s3-log-sync/.venv/bin/pip install --no-cache-dir /opt/smb-s3-log-sync
+
+# Lock down permissions
 sudo chmod 0750 /opt/smb-s3-log-sync /opt/smb-s3-log-sync/config /opt/smb-s3-log-sync/logs
+sudo chmod 0755 /opt/smb-s3-log-sync/bin/envinit
 ```
 
 ---
 
-## 3. Build the Rootless Container Image (`logsync`)
+## 3. Configure Secrets (`.env`) with `envinit`
 
-Rootless Podman stores images in `~logsync/.local/share/containers/storage`. Build and verify the image **as `logsync`**, not `root`.
+`bin/envinit` executes Python and reveals any env var formatted as `<8-char-salt>+<rclone_obscured_value>` (using `[A-Za-z0-9_-]` characters) strictly in memory, keeping secrets obscured on disk.
 
-1. Make the cloned/copied repository readable by `logsync` (for example under `/opt/smb-s3-log-sync-src`):
-
-   ```bash
-   sudo chmod -R a+rX /opt/smb-s3-log-sync-src
-   ```
-
-2. *(Only if deploying on non-x86_64 such as ARM64)* rebuild `bin/envinit` from `../envinit` before building the container image:
+1. Copy `.env.example` to `/opt/smb-s3-log-sync/.env`:
 
    ```bash
-   # Skip on x86_64 — bin/envinit is already prebuilt for Linux x86_64
-   (cd /opt/smb-s3-log-sync-src/envinit && cargo build --release)
-   cp /opt/smb-s3-log-sync-src/envinit/target/release/envinit /opt/smb-s3-log-sync-src/smb-s3-log-sync/bin/envinit
-   chmod 0755 /opt/smb-s3-log-sync-src/smb-s3-log-sync/bin/envinit
-   ```
-
-3. Build the rootless Podman image as `logsync`:
-
-   ```bash
-   sudo -u logsync -H bash -c '
-     cd /opt/smb-s3-log-sync-src/smb-s3-log-sync && \
-     podman build -f Containerfile -t localhost/smb-s3-log-sync:latest .
-   '
-   ```
-
-4. Verify the image runs `rclone` and `envinit` as UID `1000` inside `--userns=keep-id:uid=1000,gid=1000` with no baked secrets:
-
-   ```bash
-   sudo -u logsync -H podman run --rm \
-     --userns=keep-id:uid=1000,gid=1000 \
-     --entrypoint python \
-     localhost/smb-s3-log-sync:latest -c \
-     "import os, subprocess; assert os.getuid() == 1000; \
-      assert not os.path.exists('/app/.env'); \
-      assert not os.path.exists('/app/config/targets.yaml'); \
-      print(subprocess.check_output(['rclone', '--version'], text=True).splitlines()[0])"
-   ```
-
----
-
-## 4. Configure Secrets (`.env`) with `envinit`
-
-`envinit` runs inside the container before Python and transparently reveals any env var formatted as `<8-char-salt>+<rclone_obscured_value>` (using `[A-Za-z0-9_-]` characters), keeping secrets obscured on disk.
-
-1. Copy `.env.example` to `/opt/smb-s3-log-sync/.env` and restrict permissions to `logsync`:
-
-   ```bash
-   sudo cp /opt/smb-s3-log-sync-src/smb-s3-log-sync/.env.example /opt/smb-s3-log-sync/.env
-   sudo chown logsync:logsync /opt/smb-s3-log-sync/.env
+   sudo cp /opt/smb-s3-log-sync/.env.example /opt/smb-s3-log-sync/.env
+   sudo chown "${SVC_UID}:${SVC_GID}" /opt/smb-s3-log-sync/.env
    sudo chmod 0600 /opt/smb-s3-log-sync/.env
    ```
 
-2. Generate obscured values using `logsync`'s container `rclone`:
+2. Generate obscured values using host `rclone`:
 
    ```bash
    obscure_env() {
      local salt
      salt=$(tr -dc 'A-Za-z0-9_-' </dev/urandom | head -c 8)
      local obs
-     obs=$(sudo -u logsync -H podman run --rm --entrypoint rclone localhost/smb-s3-log-sync:latest obscure "$1")
+     obs=$(/usr/local/bin/rclone obscure "$1")
      printf '%s+%s\n' "$salt" "$obs"
    }
 
@@ -156,41 +132,39 @@ Rootless Podman stores images in `~logsync/.local/share/containers/storage`. Bui
    MAX_CONCURRENT_TARGETS=2
    MAX_CONCURRENT_PER_IP=1
    TICK_INTERVAL_SEC=1.0
-   LOCK_FILE=/app/logs/.sync.lock
-   LOG_DIR=/app/logs
+   LOCK_FILE=/opt/smb-s3-log-sync/logs/.sync.lock
+   LOG_DIR=/opt/smb-s3-log-sync/logs
    LOG_RETENTION_DAYS=30
    IDLE_ALERT_HOURS=24
-   RCLONE_BINARY=rclone
+   RCLONE_BINARY=/usr/local/bin/rclone
    EC2_METADATA_DISABLED=true
    ```
 
    > **Notes:**
-   > - Do **not** quote values in `.env` if systemd `EnvironmentFile=` will pass literal quotes, or verify `envinit` receives unquoted `<salt>+<obscured>`. Plain `KEY=value` lines without quotes work identically in both `systemd` and `podman --env-file`.
-   > - Ensure `LOCK_FILE=/app/logs/.sync.lock` and `LOG_DIR=/app/logs` (or `./logs/.sync.lock` / `./logs` since `WORKDIR /app`).
-   > - If using IAM/AWS CLI profile files instead of `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, remove those two lines, place credentials in `/opt/smb-s3-log-sync/aws/`, set `chown -R logsync:logsync` / `chmod 0640`, and add `Volume=/opt/smb-s3-log-sync/aws:/tmp/.aws:ro,z` to `~logsync/.config/containers/systemd/smb-s3-log-sync.container`.
+   > - Do **not** quote values in `.env`; `systemd`'s `EnvironmentFile=` treats quotes literally if mixed across tools. Plain `KEY=value` lines work identically in both `systemd` and `bin/envinit --env-file`.
+   > - If using AWS profile credential files instead of `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, place them under `/opt/smb-s3-log-sync/aws/` (`chown -R "${SVC_UID}:${SVC_GID}"`, `chmod 0600`) and set `AWS_SHARED_CREDENTIALS_FILE=/opt/smb-s3-log-sync/aws/credentials` and `AWS_CONFIG_FILE=/opt/smb-s3-log-sync/aws/config` in `.env` (keep `ProtectHome=true` enabled in `systemd`).
 
 ---
 
-## 5. Configure `targets.yaml`
+## 4. Configure `targets.yaml`
 
-1. Copy the example config and set permissions for `logsync`:
+1. Copy the example config and restrict permissions:
 
    ```bash
-   sudo cp /opt/smb-s3-log-sync-src/smb-s3-log-sync/config/targets.example.yaml \
-     /opt/smb-s3-log-sync/config/targets.yaml
-   sudo chown logsync:logsync /opt/smb-s3-log-sync/config/targets.yaml
-   sudo chmod 0640 /opt/smb-s3-log-sync/config/targets.yaml
+   sudo cp /opt/smb-s3-log-sync/config/targets.example.yaml /opt/smb-s3-log-sync/config/targets.yaml
+   sudo chown "${SVC_UID}:${SVC_GID}" /opt/smb-s3-log-sync/config/targets.yaml
+   sudo chmod 0600 /opt/smb-s3-log-sync/config/targets.yaml
    ```
 
 2. Generate `password_obscured` for each SMB machine password:
 
    ```bash
-   sudo -u logsync -H podman run --rm --entrypoint rclone localhost/smb-s3-log-sync:latest obscure "SMB_PASSWORD"
+   /usr/local/bin/rclone obscure "SMB_PASSWORD"
    ```
 
    *(Note: `targets.yaml` uses raw `rclone obscure` output **without** an `8-char+` salt prefix.)*
 
-3. Edit `/opt/smb-s3-log-sync/config/targets.yaml` and ensure every target has:
+3. Edit `/opt/smb-s3-log-sync/config/targets.yaml` and ensure every target satisfies schema rules:
    - `name`: `^[A-Za-z0-9_-]{1,64}$` (may repeat once for `TOP` and once for `BOT`, never duplicated on the same `side`)
    - `plant_name`: mandatory non-empty string (no `/`, `\`, `.`, `..`, or control chars)
    - `bay_name`: mandatory non-empty string (no `/`, `\`, `.`, `..`, or control chars)
@@ -202,41 +176,33 @@ Rootless Podman stores images in `~logsync/.local/share/containers/storage`. Bui
 
 ---
 
-## 6. Validate Configuration & Run Staging Dry-Run Before Enabling Service
+## 5. Validate Configuration & Run Staging Dry-Run as User `4515283`
 
-Always pass `--userns=keep-id:uid=1000,gid=1000` on manual `podman run` commands so bind-mounted files in `/opt/smb-s3-log-sync/logs` remain owned by `logsync`.
+Notice that manual CLI invocations use `bin/envinit --env-file ...` (whereas `systemd` loads `.env` via `EnvironmentFile=`). Run these commands using `#${SVC_UID}` so any files created in `logs/` have the exact service ownership:
 
 1. **Validate config and `envinit` decryption (`exit 0` expected):**
 
    ```bash
-   sudo -u logsync -H podman run --rm \
-     --userns=keep-id:uid=1000,gid=1000 \
-     --env-file /opt/smb-s3-log-sync/.env \
-     --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
-     --cap-drop=ALL --security-opt=no-new-privileges:true \
-     -v /opt/smb-s3-log-sync/config:/app/config:ro,z \
-     -v /opt/smb-s3-log-sync/logs:/app/logs:rw,z \
-     localhost/smb-s3-log-sync:latest \
-     --config /app/config/targets.yaml --validate-only
+   sudo -H -u "#${SVC_UID}" -g "#${SVC_GID}" \
+     env HOME=/tmp XDG_CACHE_HOME=/tmp/rclone-cache XDG_CONFIG_HOME=/tmp/rclone-config RCLONE_TEMP_DIR=/tmp \
+     /opt/smb-s3-log-sync/bin/envinit --env-file /opt/smb-s3-log-sync/.env \
+     /opt/smb-s3-log-sync/.venv/bin/python -m log_sync.main \
+     --config /opt/smb-s3-log-sync/config/targets.yaml --validate-only
    ```
 
 2. **Run a single `--dry-run --once` pass:**
 
    ```bash
-   sudo -u logsync -H podman run --rm \
-     --userns=keep-id:uid=1000,gid=1000 \
-     --env-file /opt/smb-s3-log-sync/.env \
-     --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
-     --cap-drop=ALL --security-opt=no-new-privileges:true \
-     -v /opt/smb-s3-log-sync/config:/app/config:ro,z \
-     -v /opt/smb-s3-log-sync/logs:/app/logs:rw,z \
-     localhost/smb-s3-log-sync:latest \
-     --config /app/config/targets.yaml --dry-run --once
+   sudo -H -u "#${SVC_UID}" -g "#${SVC_GID}" \
+     env HOME=/tmp XDG_CACHE_HOME=/tmp/rclone-cache XDG_CONFIG_HOME=/tmp/rclone-config RCLONE_TEMP_DIR=/tmp \
+     /opt/smb-s3-log-sync/bin/envinit --env-file /opt/smb-s3-log-sync/.env \
+     /opt/smb-s3-log-sync/.venv/bin/python -m log_sync.main \
+     --config /opt/smb-s3-log-sync/config/targets.yaml --dry-run --once
    ```
 
 3. **Verify:**
-   - All enabled `TOP/...` and `BOT/...` targets logged `status=ok` or `status=idle` (no `lockout` or `error`).
-   - `/opt/smb-s3-log-sync/logs/runs/YYYY-MM-DD.jsonl` shows `dst:<S3_BUCKET>/<S3_PREFIX>/<side>/<target.name>/<smb_share>/...` with **no machine IP** in the destination URI and all secrets redacted.
+   - All enabled `TOP/...` and `BOT/...` targets logged `status=ok` or `status=idle`.
+   - `/opt/smb-s3-log-sync/logs/runs/$(TZ=Asia/Kolkata date +%F).jsonl` shows `dst:<S3_BUCKET>/<S3_PREFIX>/<side>/<target.name>/<smb_share>/...` with **no machine IP** in the destination URI and all secrets redacted.
    - `/opt/smb-s3-log-sync/logs/pending/` was **not** created during `--dry-run`.
 
 4. **Run one live `--once` pass** (without `--dry-run`) and confirm:
@@ -245,109 +211,60 @@ Always pass `--userns=keep-id:uid=1000,gid=1000` on manual `podman run` commands
 
 ---
 
-## 7. Install & Enable Rootless `systemd` User Quadlet (`logsync`)
+## 6. Install & Enable Native `systemd` Service
 
-Because `systemctl --user` talks to `logsync`'s user D-Bus session, invoke it with `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` set (or from an SSH/login session directly as `logsync`):
+Install [deploy/smb-s3-log-sync.service](file:///mnt/windows/techstax/codebases/rclone-smb-stripped/final-repo/smb-s3-log-sync/deploy/smb-s3-log-sync.service), substituting the resolved numeric `SVC_UID` and `SVC_GID` into `User=` and `Group=`:
 
-```bash
-LOGSYNC_UID=$(id -u logsync)
-```
-
-1. Install the rootless Quadlet unit into `~logsync/.config/containers/systemd/`:
+1. Install and inspect the generated unit file:
 
    ```bash
-   sudo -u logsync -H mkdir -p ~logsync/.config/containers/systemd
-   sudo install -o logsync -g logsync -m 0644 \
-     /opt/smb-s3-log-sync-src/smb-s3-log-sync/deploy/smb-s3-log-sync.rootless.container \
-     ~logsync/.config/containers/systemd/smb-s3-log-sync.container
+   sed -e "s/__SVC_UID__/${SVC_UID}/g" -e "s/__SVC_GID__/${SVC_GID}/g" \
+     /opt/smb-s3-log-sync/deploy/smb-s3-log-sync.service | \
+     sudo tee /etc/systemd/system/smb-s3-log-sync.service >/dev/null
+   sudo chmod 0644 /etc/systemd/system/smb-s3-log-sync.service
+
+   sudo systemctl daemon-reload
+   sudo systemd-analyze verify /etc/systemd/system/smb-s3-log-sync.service
+   sudo systemctl cat smb-s3-log-sync.service
    ```
 
-2. Verify Quadlet generates a valid `systemd --user` unit cleanly:
+2. Enable at boot and start the service:
 
    ```bash
-   sudo -u logsync -H /usr/lib/systemd/system-generators/podman-system-generator --user --dryrun
-   sudo runuser -u logsync -- env \
-     XDG_RUNTIME_DIR="/run/user/${LOGSYNC_UID}" \
-     DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${LOGSYNC_UID}/bus" \
-     systemctl --user daemon-reload
-   sudo runuser -u logsync -- env \
-     XDG_RUNTIME_DIR="/run/user/${LOGSYNC_UID}" \
-     DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${LOGSYNC_UID}/bus" \
-     systemctl --user cat smb-s3-log-sync.service
+   sudo systemctl enable --now smb-s3-log-sync.service cron chrony
+   sudo systemctl status smb-s3-log-sync.service --no-pager
+   sudo journalctl -u smb-s3-log-sync.service -n 30 --no-pager
    ```
 
-3. Start the user service and verify status & logs:
-
-   ```bash
-   sudo runuser -u logsync -- env \
-     XDG_RUNTIME_DIR="/run/user/${LOGSYNC_UID}" \
-     DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${LOGSYNC_UID}/bus" \
-     systemctl --user start smb-s3-log-sync.service
-
-   sudo runuser -u logsync -- env \
-     XDG_RUNTIME_DIR="/run/user/${LOGSYNC_UID}" \
-     DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${LOGSYNC_UID}/bus" \
-     systemctl --user status smb-s3-log-sync.service --no-pager
-
-   sudo -u logsync -H podman ps --filter name=smb-s3-log-sync
-   sudo journalctl _UID="${LOGSYNC_UID}" -n 30 --no-pager
-   ```
-
-4. **Verify automatic startup on server reboot:**
-   - Two mechanisms work together so the rootless container starts unattended on reboot:
-     1. `sudo loginctl enable-linger logsync` starts `user@${LOGSYNC_UID}.service` (`systemd --user` for `logsync`) at boot without requiring an SSH login.
-     2. `deploy/smb-s3-log-sync.rootless.container` defines `[Install]` `WantedBy=default.target`, so Quadlet wires `/run/user/${LOGSYNC_UID}/systemd/generator/default.target.wants/smb-s3-log-sync.service` automatically.
-   - Confirm both before rebooting:
-
+3. **Verify automatic startup on server reboot:**
+   - Confirm `systemctl is-enabled smb-s3-log-sync.service` reports `enabled`.
+   - Test an actual server reboot (`sudo reboot`) and confirm without manual intervention:
      ```bash
-     loginctl show-user logsync -p Linger                                  # Expected: Linger=yes
-     sudo runuser -u logsync -- env \
-       XDG_RUNTIME_DIR="/run/user/${LOGSYNC_UID}" \
-       DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${LOGSYNC_UID}/bus" \
-       systemctl --user is-enabled smb-s3-log-sync.service                 # Expected: generated
-     ls -l "/run/user/${LOGSYNC_UID}/systemd/generator/default.target.wants/smb-s3-log-sync.service"
+     sudo systemctl status smb-s3-log-sync.service --no-pager   # active (running)
+     systemctl show -p MainPID --value smb-s3-log-sync.service # non-zero PID
+     cat /opt/smb-s3-log-sync/logs/heartbeat.log               # fresh ts after boot
      ```
-
-   - Ensure `cron` and `chrony` are also enabled at boot:
-
-     ```bash
-     sudo systemctl enable --now cron chrony
-     ```
-
-   - **Test an actual server reboot** (`sudo reboot`) and after it comes back up (without manually starting the service or logging in as `logsync`), confirm:
-
-     ```bash
-     LOGSYNC_UID=$(id -u logsync)
-     sudo runuser -u logsync -- env \
-       XDG_RUNTIME_DIR="/run/user/${LOGSYNC_UID}" \
-       DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${LOGSYNC_UID}/bus" \
-       systemctl --user status smb-s3-log-sync.service --no-pager           # active (running)
-     sudo -u logsync -H podman ps --filter name=smb-s3-log-sync             # Up ...
-     cat /opt/smb-s3-log-sync/logs/heartbeat.log                            # fresh ts after boot
-     ```
-
-     *(If the server had an unclean power loss, the Linux kernel releases the old `flock` on `/opt/smb-s3-log-sync/logs/.sync.lock` automatically at reboot, so the container re-acquires the lock and starts cleanly.)*
+   - *(On unclean power loss, the kernel automatically releases the old `flock` on `/opt/smb-s3-log-sync/logs/.sync.lock` at reboot, and `SyncScheduler` promotes any leftover WAL markers in `logs/inflight/` into `logs/pending/manifest.txt` as `RESCAN <prefix>` before starting workers.)*
 
 ---
 
-## 8. Install Root-Run Host Healthcheck, Cron & Logrotate
+## 7. Install `root`-Run Native `systemd` Healthcheck, Cron & Logrotate
 
-Although the Podman container runs rootlessly as `logsync`, **the healthcheck bash script and cron job run as `root`**. `deploy/smb-s3-log-sync-healthcheck.sh` reads `/opt/smb-s3-log-sync/logs/heartbeat.log`, `/proc/<pid>`, and `/sys/fs/cgroup/.../cgroup.procs` as `root`, and uses `runuser -u "$PODMAN_USER"` (`PODMAN_USER=logsync` by default, with `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`) whenever calling `systemctl --user` or `podman`.
+[deploy/smb-s3-log-sync-healthcheck.sh](file:///mnt/windows/techstax/codebases/rclone-smb-stripped/final-repo/smb-s3-log-sync/deploy/smb-s3-log-sync-healthcheck.sh) monitors `smb-s3-log-sync.service` directly via `systemctl` and `/proc/<MainPID>` (no Podman needed). It runs every 2 minutes as `root` via `/etc/cron.d/smb-s3-log-sync-healthcheck`.
 
-1. Install the healthcheck script and `/etc/cron.d` job as `root`:
+1. Install the healthcheck script, cron entry, and log file:
 
    ```bash
-   cd /opt/smb-s3-log-sync-src/smb-s3-log-sync
-   sudo install -o root -g root -m 0750 deploy/smb-s3-log-sync-healthcheck.sh \
+   sudo install -o root -g root -m 0750 /opt/smb-s3-log-sync/deploy/smb-s3-log-sync-healthcheck.sh \
      /usr/local/sbin/smb-s3-log-sync-healthcheck.sh
-   sudo install -o root -g root -m 0644 deploy/smb-s3-log-sync-healthcheck.cron \
+   sudo install -o root -g root -m 0644 /opt/smb-s3-log-sync/deploy/smb-s3-log-sync-healthcheck.cron \
      /etc/cron.d/smb-s3-log-sync-healthcheck
    sudo touch /var/log/smb-s3-log-sync-healthcheck.log
    sudo chown root:adm /var/log/smb-s3-log-sync-healthcheck.log 2>/dev/null || sudo chown root:root /var/log/smb-s3-log-sync-healthcheck.log
    sudo chmod 0640 /var/log/smb-s3-log-sync-healthcheck.log
    ```
 
-2. Configure `logrotate` for `/var/log/smb-s3-log-sync-healthcheck.log` at `/etc/logrotate.d/smb-s3-log-sync-healthcheck`:
+2. Configure `logrotate` at `/etc/logrotate.d/smb-s3-log-sync-healthcheck`:
 
    ```conf
    /var/log/smb-s3-log-sync-healthcheck.log {
@@ -361,7 +278,7 @@ Although the Podman container runs rootlessly as `logsync`, **the healthcheck ba
    }
    ```
 
-3. Verify heartbeat and root-run healthcheck immediately:
+3. Verify healthy operation immediately:
 
    ```bash
    cat /opt/smb-s3-log-sync/logs/heartbeat.log
@@ -370,64 +287,76 @@ Although the Podman container runs rootlessly as `logsync`, **the healthcheck ba
    sudo journalctl -u cron -n 20 --no-pager
    ```
 
-   *(If you ever deploy in a rootful Podman setup instead, override `PODMAN_USER=""` before calling the script or inside `/etc/cron.d/smb-s3-log-sync-healthcheck`.)*
+4. **Verify 3-strike hang detection & automatic `systemd` restart (staging test):**
+   1. Freeze the running process with `SIGSTOP`:
+      ```bash
+      MAIN_PID=$(systemctl show -p MainPID --value smb-s3-log-sync.service)
+      sudo kill -STOP "$MAIN_PID"
+      ```
+   2. Wait 50 seconds (past `MAX_HEARTBEAT_AGE_SEC=45`), then run:
+      ```bash
+      for i in 1 2 3; do sudo /usr/local/sbin/smb-s3-log-sync-healthcheck.sh; done
+      ```
+   3. Confirm `/var/log/smb-s3-log-sync-healthcheck.log` shows two `WARN` lines (`1/3`, `2/3` with `main_process_stopped;heartbeat_stale`) followed by `ERROR` (`3/3`) triggering `systemctl kill --kill-who=all -s SIGKILL smb-s3-log-sync.service`, and `systemd` spawns a new `MainPID` after `RestartSec=30`:
+      ```bash
+      tail -n 10 /var/log/smb-s3-log-sync-healthcheck.log
+      sleep 35
+      sudo systemctl status smb-s3-log-sync.service --no-pager   # active (running) with new MainPID
+      cat /opt/smb-s3-log-sync/logs/heartbeat.log
+      ```
+
+5. **Verify manual-stop protection:**
+   ```bash
+   sudo systemctl stop smb-s3-log-sync.service
+   for i in 1 2 3 4; do sudo /usr/local/sbin/smb-s3-log-sync-healthcheck.sh; done
+   sudo systemctl is-active smb-s3-log-sync.service        # Expected: inactive
+   sudo cat /run/smb-s3-log-sync-healthcheck/fail_count   # Expected: 0
+   sudo systemctl start smb-s3-log-sync.service
+   ```
 
 ---
 
-## 9. External Post-Processor & Alerting Integration
+## 8. Daily Audit Rotation, External Post-Processor & Alerting
 
+- **Daily audit logs & midnight zip archiving (`src/log_sync/audit.py` + `main.py`):**
+  - Daily files are written to `/opt/smb-s3-log-sync/logs/audit-YYYY-MM-DD.csv` and `/opt/smb-s3-log-sync/logs/runs/YYYY-MM-DD.jsonl` using `TIMEZONE` (`Asia/Kolkata`).
+  - At startup and every 24 hours at `TIMEZONE` midnight, prior days' CSV and JSONL files are atomically archived into `/opt/smb-s3-log-sync/logs/audit-YYYY-MM-DD.zip` and the unarchived originals are removed; archives older than `LOG_RETENTION_DAYS` are pruned automatically.
+  - Both audit write failures and midnight rotation failures set `audit_ok=0` in `heartbeat.log`, causing the healthcheck to log `audit_log_write_failed`.
 - **Pending copy manifest (`/opt/smb-s3-log-sync/logs/pending/manifest.txt`):**
-  - Before each live `rclone copy`, `log_sync` writes and `fsync`s a private WAL marker in `/opt/smb-s3-log-sync/logs/inflight/`, then deletes it only after `manifest.txt` is appended and `fsync`ed.
-  - After each live `rclone copy` that transfers 1+ files, `log_sync` appends each copied file's S3 key (`<S3_PREFIX>/<side>/<target.name>/<smb_share>[/<smb_subpath>][/<date_subpath>]/<file>`) to `/opt/smb-s3-log-sync/logs/pending/manifest.txt`. If a previous run was `SIGKILL`ed or lost power mid-transfer, startup recovery promotes any leftover `logs/inflight/` marker to a `RESCAN <prefix>` line in `manifest.txt`.
-  - Keep `logs/inflight/` private to `log_sync`, ensure your external post-processor runs with access to `/opt/smb-s3-log-sync/logs/pending/manifest.txt` (or as `logsync` / group-readable), handles `RESCAN <prefix>` lines, and consumes/rotates `manifest.txt` safely so it does not grow unboundedly.
-- **Lockout / Fatal Exit Alerts (`RestartPreventExitStatus=10 11 12 20`):**
-  - When `smb-s3-log-sync.service` exits `20` (AD lockout or all local targets quarantined), `systemd --user` intentionally stops the service instead of restarting it.
-  - Attach a user-unit `OnFailure=` alert drop-in in `~logsync/.config/systemd/user/smb-s3-log-sync.service.d/alert.conf` (and/or monitor `CRITICAL` lines in `/var/log/smb-s3-log-sync-healthcheck.log` and `systemctl --user is-failed smb-s3-log-sync.service`) so operators are notified immediately.
+  - Keep `logs/inflight/` private to `log_sync`. After each live `rclone copy` transferring 1+ files, S3 keys (`<S3_PREFIX>/<side>/<target.name>/<smb_share>[/<smb_subpath>][/<date_subpath>]/<file>`) are appended and `fsync`ed to `manifest.txt` (with crash recovery inserting `RESCAN <prefix>`).
+- **Fatal exit alerts (`RestartPreventExitStatus=10 11 12 20`):**
+  - Exit `20` (AD lockout or all local targets quarantined) stops `smb-s3-log-sync.service` cleanly without restarting. Attach an `OnFailure=` unit drop-in in `/etc/systemd/system/smb-s3-log-sync.service.d/alert.conf` and monitor `CRITICAL` entries in `/var/log/smb-s3-log-sync-healthcheck.log`.
 
 ---
 
-## 10. Day-2 Operations: Upgrades & Config Changes
+## 9. Day-2 Operations: Upgrades & Diagnostics
 
-```bash
-LOGSYNC_UID=$(id -u logsync)
-```
+*(Run inside a shell where `SVC_USER="4515283"`, `SVC_UID`, and `SVC_GID` are resolved as in Section 1.2.)*
 
 1. **Updating `targets.yaml` or `.env`:**
 
    ```bash
-   # Validate new config against the currently built rootless image without touching the running container
-   sudo -u logsync -H podman run --rm \
-     --userns=keep-id:uid=1000,gid=1000 \
-     --env-file /opt/smb-s3-log-sync/.env \
-     --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m \
-     --cap-drop=ALL --security-opt=no-new-privileges:true \
-     -v /opt/smb-s3-log-sync/config:/app/config:ro,z \
-     -v /opt/smb-s3-log-sync/logs:/app/logs:rw,z \
-     localhost/smb-s3-log-sync:latest \
-     --config /app/config/targets.yaml --validate-only
+   sudo -H -u "#${SVC_UID}" -g "#${SVC_GID}" \
+     env HOME=/tmp XDG_CACHE_HOME=/tmp/rclone-cache XDG_CONFIG_HOME=/tmp/rclone-config RCLONE_TEMP_DIR=/tmp \
+     /opt/smb-s3-log-sync/bin/envinit --env-file /opt/smb-s3-log-sync/.env \
+     /opt/smb-s3-log-sync/.venv/bin/python -m log_sync.main \
+     --config /opt/smb-s3-log-sync/config/targets.yaml --validate-only
 
-   # Restart cleanly (SIGTERM -> 15s grace -> fresh rootless container)
-   sudo runuser -u logsync -- env \
-     XDG_RUNTIME_DIR="/run/user/${LOGSYNC_UID}" \
-     DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${LOGSYNC_UID}/bus" \
-     systemctl --user restart smb-s3-log-sync.service
+   sudo systemctl restart smb-s3-log-sync.service
    ```
 
-2. **Updating container image:**
+2. **Updating Python code:**
 
    ```bash
-   sudo -u logsync -H bash -c '
-     cd /opt/smb-s3-log-sync-src/smb-s3-log-sync && \
-     podman build -f Containerfile -t localhost/smb-s3-log-sync:latest .
-   '
-   sudo runuser -u logsync -- env \
-     XDG_RUNTIME_DIR="/run/user/${LOGSYNC_UID}" \
-     DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${LOGSYNC_UID}/bus" \
-     systemctl --user restart smb-s3-log-sync.service
+   sudo cp -a /path/to/repo/smb-s3-log-sync/src /opt/smb-s3-log-sync/
+   sudo cp /path/to/repo/smb-s3-log-sync/pyproject.toml /opt/smb-s3-log-sync/
+   sudo chown -R "${SVC_UID}:${SVC_GID}" /opt/smb-s3-log-sync
+   sudo -H -u "#${SVC_UID}" -g "#${SVC_GID}" /opt/smb-s3-log-sync/.venv/bin/pip install --no-cache-dir --no-deps /opt/smb-s3-log-sync
+   sudo systemctl restart smb-s3-log-sync.service
    ```
 
 3. **Useful diagnostic commands:**
-   - Live container stdout/stderr: `sudo journalctl _UID="${LOGSYNC_UID}" -f` (or as `logsync`: `journalctl --user -u smb-s3-log-sync.service -f`)
-   - Audit logs: `tail -f /opt/smb-s3-log-sync/logs/runs/$(date -u +%F).jsonl`
+   - Service logs: `sudo journalctl -u smb-s3-log-sync.service -f`
+   - Daily audit JSONL: `tail -f "/opt/smb-s3-log-sync/logs/runs/$(TZ=Asia/Kolkata date +%F).jsonl"`
    - Heartbeat state: `cat /opt/smb-s3-log-sync/logs/heartbeat.log`
-   - Healthcheck history: `tail -n 50 /var/log/smb-s3-log-sync-healthcheck.log`
+   - Healthcheck log: `tail -n 50 /var/log/smb-s3-log-sync-healthcheck.log`

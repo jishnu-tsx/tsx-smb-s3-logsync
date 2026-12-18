@@ -138,7 +138,7 @@ Run this checklist end-to-end on the target Ubuntu/Linux host before enabling li
   - `INFO: log_sync started targets=[TOP/..., BOT/...] dry_run=True once=True s3_prefix=<S3_BUCKET>/<S3_PREFIX>`
   - `logs/pending/` was **not** written during `--dry-run`.
   - `logs/heartbeat.log` **was** created with `ts=...`, `overdue_at=0`, `audit_ok=1`, `active_workers=0`.
-  - `logs/runs/YYYY-MM-DD.jsonl` and `logs/audit-YYYY-MM.csv` recorded every target run.
+  - `logs/runs/YYYY-MM-DD.jsonl` and `logs/audit-YYYY-MM-DD.csv` recorded every target run (and at each 24-hour `TIMEZONE` midnight rollover, the previous day's CSV and JSONL files are zipped into `logs/audit-YYYY-MM-DD.zip` and fresh daily files are created).
 - [ ] **Inspect `argv_redacted` inside `logs/runs/YYYY-MM-DD.jsonl`:**
   - Destination URI (`argv_redacted[3]`) is `dst:<S3_BUCKET>/<S3_PREFIX>/<side>/<target.name>/<smb_share>[/<smb_subpath>][/<date_subpath>]`.
   - **Confirm machine IP (`target.ip`), `plant_name`, and `bay_name` are NOT in the S3 destination path.**

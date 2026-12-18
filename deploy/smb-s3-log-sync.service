@@ -1,0 +1,44 @@
+[Unit]
+Description=SMB to S3 Log Sync Daemon
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+# Replaced at install time with numeric UID/GID from `getent passwd 4515283`
+# because systemd treats an all-digit User= value as a UID, not a username lookup.
+User=__SVC_UID__
+Group=__SVC_GID__
+WorkingDirectory=/opt/smb-s3-log-sync
+EnvironmentFile=/opt/smb-s3-log-sync/.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+Environment=HOME=/tmp
+Environment=XDG_CACHE_HOME=/tmp/rclone-cache
+Environment=XDG_CONFIG_HOME=/tmp/rclone-config
+Environment=RCLONE_TEMP_DIR=/tmp
+ExecStart=/opt/smb-s3-log-sync/bin/envinit /opt/smb-s3-log-sync/.venv/bin/python -m log_sync.main --config /opt/smb-s3-log-sync/config/targets.yaml
+
+# Clean shutdown + cgroup cleanup of any child rclone processes
+KillMode=control-group
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+# Auto-restart on crashes or healthcheck SIGKILL, but stop on fatal config/lock/auth exit codes
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=10 11 12 20
+
+# Host hardening (keeps /opt/smb-s3-log-sync read-only except logs/)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+ReadWritePaths=/opt/smb-s3-log-sync/logs
+
+[Install]
+WantedBy=multi-user.target
