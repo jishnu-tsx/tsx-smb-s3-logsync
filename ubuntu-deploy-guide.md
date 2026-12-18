@@ -142,7 +142,7 @@ sudo chmod 0755 /opt/smb-s3-log-sync/bin/envinit
 
    > **Notes:**
    > - Do **not** quote values in `.env`; `systemd`'s `EnvironmentFile=` treats quotes literally if mixed across tools. Plain `KEY=value` lines work identically in both `systemd` and `bin/envinit --env-file`.
-   > - If using AWS profile credential files instead of `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, place them under `/opt/smb-s3-log-sync/aws/` (`chown -R "${SVC_UID}:${SVC_GID}"`, `chmod 0600`) and set `AWS_SHARED_CREDENTIALS_FILE=/opt/smb-s3-log-sync/aws/credentials` and `AWS_CONFIG_FILE=/opt/smb-s3-log-sync/aws/config` in `.env` (keep `ProtectHome=true` enabled in `systemd`).
+   > - **Using AWS CLI (`~/.aws`) fallback:** if `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are omitted from `.env`, `log_sync` and `rclone` automatically fall back to `/home/4515283/.aws/credentials` or `/home/4515283/.aws/config` (readable because `deploy/smb-s3-log-sync.service` sets `ProtectHome=read-only` and does not override `HOME`). You can also set `AWS_PROFILE` / `AWS_SHARED_CREDENTIALS_FILE` / `AWS_CONFIG_FILE` in `.env`.
 
 ---
 
@@ -184,7 +184,7 @@ Notice that manual CLI invocations use `bin/envinit --env-file ...` (whereas `sy
 
    ```bash
    sudo -H -u "#${SVC_UID}" -g "#${SVC_GID}" \
-     env HOME=/tmp XDG_CACHE_HOME=/tmp/rclone-cache XDG_CONFIG_HOME=/tmp/rclone-config RCLONE_TEMP_DIR=/tmp \
+     env XDG_CACHE_HOME=/tmp/rclone-cache XDG_CONFIG_HOME=/tmp/rclone-config RCLONE_TEMP_DIR=/tmp \
      /opt/smb-s3-log-sync/bin/envinit --env-file /opt/smb-s3-log-sync/.env \
      /opt/smb-s3-log-sync/.venv/bin/python -m log_sync.main \
      --config /opt/smb-s3-log-sync/config/targets.yaml --validate-only
@@ -194,7 +194,7 @@ Notice that manual CLI invocations use `bin/envinit --env-file ...` (whereas `sy
 
    ```bash
    sudo -H -u "#${SVC_UID}" -g "#${SVC_GID}" \
-     env HOME=/tmp XDG_CACHE_HOME=/tmp/rclone-cache XDG_CONFIG_HOME=/tmp/rclone-config RCLONE_TEMP_DIR=/tmp \
+     env XDG_CACHE_HOME=/tmp/rclone-cache XDG_CONFIG_HOME=/tmp/rclone-config RCLONE_TEMP_DIR=/tmp \
      /opt/smb-s3-log-sync/bin/envinit --env-file /opt/smb-s3-log-sync/.env \
      /opt/smb-s3-log-sync/.venv/bin/python -m log_sync.main \
      --config /opt/smb-s3-log-sync/config/targets.yaml --dry-run --once
@@ -337,7 +337,7 @@ Install [deploy/smb-s3-log-sync.service](file:///mnt/windows/techstax/codebases/
 
    ```bash
    sudo -H -u "#${SVC_UID}" -g "#${SVC_GID}" \
-     env HOME=/tmp XDG_CACHE_HOME=/tmp/rclone-cache XDG_CONFIG_HOME=/tmp/rclone-config RCLONE_TEMP_DIR=/tmp \
+     env XDG_CACHE_HOME=/tmp/rclone-cache XDG_CONFIG_HOME=/tmp/rclone-config RCLONE_TEMP_DIR=/tmp \
      /opt/smb-s3-log-sync/bin/envinit --env-file /opt/smb-s3-log-sync/.env \
      /opt/smb-s3-log-sync/.venv/bin/python -m log_sync.main \
      --config /opt/smb-s3-log-sync/config/targets.yaml --validate-only

@@ -13,7 +13,8 @@ WorkingDirectory=/opt/smb-s3-log-sync
 EnvironmentFile=/opt/smb-s3-log-sync/.env
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONUNBUFFERED=1
-Environment=HOME=/tmp
+# Keep HOME at the user's home directory so ~/.aws CLI credentials remain discoverable;
+# redirect rclone cache/config/temp to PrivateTmp (/tmp) since /home is read-only.
 Environment=XDG_CACHE_HOME=/tmp/rclone-cache
 Environment=XDG_CONFIG_HOME=/tmp/rclone-config
 Environment=RCLONE_TEMP_DIR=/tmp
@@ -29,11 +30,12 @@ Restart=on-failure
 RestartSec=30
 RestartPreventExitStatus=10 11 12 20
 
-# Host hardening (keeps /opt/smb-s3-log-sync read-only except logs/)
+# Host hardening (keeps /opt/smb-s3-log-sync and /home read-only except logs/;
+# read-only lets user 4515283 read ~/.aws/credentials when env keys are omitted)
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ProtectHome=true
+ProtectHome=read-only
 ProtectKernelTunables=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
