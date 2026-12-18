@@ -9,16 +9,16 @@ Type=simple
 # because systemd treats an all-digit User= value as a UID, not a username lookup.
 User=__SVC_UID__
 Group=__SVC_GID__
-WorkingDirectory=/opt/smb-s3-log-sync
-EnvironmentFile=/opt/smb-s3-log-sync/.env
+WorkingDirectory=__APP_DIR__
+EnvironmentFile=__APP_DIR__/.env
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONUNBUFFERED=1
 # Keep HOME at the user's home directory so ~/.aws CLI credentials remain discoverable;
-# redirect rclone cache/config/temp to PrivateTmp (/tmp) since /home is read-only.
+# redirect rclone cache/config/temp into PrivateTmp (/tmp).
 Environment=XDG_CACHE_HOME=/tmp/rclone-cache
 Environment=XDG_CONFIG_HOME=/tmp/rclone-config
 Environment=RCLONE_TEMP_DIR=/tmp
-ExecStart=/opt/smb-s3-log-sync/bin/envinit /opt/smb-s3-log-sync/.venv/bin/python -m log_sync.main --config /opt/smb-s3-log-sync/config/targets.yaml
+ExecStart=__APP_DIR__/bin/envinit __APP_DIR__/.venv/bin/python -m log_sync.main --config __APP_DIR__/config/targets.yaml
 
 # Clean shutdown + cgroup cleanup of any child rclone processes
 KillMode=control-group
@@ -30,17 +30,17 @@ Restart=on-failure
 RestartSec=30
 RestartPreventExitStatus=10 11 12 20
 
-# Host hardening (keeps /opt/smb-s3-log-sync and /home read-only except logs/;
-# read-only lets user 4515283 read ~/.aws/credentials when env keys are omitted)
+# Host hardening: ProtectHome=false allows running from /home/<user>/... and reading ~/.aws,
+# while ProtectSystem=strict keeps the OS read-only except ReadWritePaths (logs/).
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ProtectHome=read-only
+ProtectHome=false
 ProtectKernelTunables=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
 CapabilityBoundingSet=
-ReadWritePaths=/opt/smb-s3-log-sync/logs
+ReadWritePaths=__APP_DIR__/logs
 
 [Install]
 WantedBy=multi-user.target

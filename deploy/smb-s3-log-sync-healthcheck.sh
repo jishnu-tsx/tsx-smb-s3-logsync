@@ -4,7 +4,7 @@ set -euo pipefail
 # =============================================================================
 # Configurable Settings (verify these against your server before enabling)
 # =============================================================================
-APP_DIR="${APP_DIR:-/opt/smb-s3-log-sync}"               # Deploy root (parent of ./config and ./logs)
+APP_DIR="${APP_DIR:-/home/4515283/smb-s3-poller/smb-s3-log-sync}"   # Deploy root (parent of ./config and ./logs)
 SERVICE_NAME="${SERVICE_NAME:-smb-s3-log-sync.service}"   # Exact systemd unit name
 SYSTEMCTL_SCOPE="${SYSTEMCTL_SCOPE:-system}"              # "system" (/etc/systemd/system) or "user"
 SERVICE_USER="${SERVICE_USER:-}"                          # Only used when SYSTEMCTL_SCOPE="user" (supports numeric usernames like 4515283)
