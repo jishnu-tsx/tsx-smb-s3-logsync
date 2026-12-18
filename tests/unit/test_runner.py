@@ -140,7 +140,7 @@ def test_mode_aware_command_and_env_builder() -> None:
     assert "--use-server-modtime" not in argv_a
     assert "--fast-list" not in argv_a
     assert "--min-age" not in argv_a
-    assert "/TOP/pnp_02/" in argv_a[3]
+    assert "/plant1/bay1/TOP/pnp_02/" in argv_a[3]
     assert "OBSCURED_PW_123" not in " ".join(argv_a)
 
     # Check exact --filter order

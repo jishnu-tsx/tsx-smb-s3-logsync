@@ -489,9 +489,9 @@ class TargetConfig(BaseModel):
         return self
 
     @property
-    def target_key(self) -> tuple[str, str]:
-        """Return unique target identity scoped by side and machine name."""
-        return (self.side, self.name)
+    def target_key(self) -> tuple[str, str, str, str]:
+        """Return unique target identity scoped by plant, bay, side, and machine name."""
+        return (self.plant_name, self.bay_name, self.side, self.name)
 
     @property
     def smb_full_path(self) -> str:
@@ -514,8 +514,16 @@ class TargetConfig(BaseModel):
     def build_s3_dest_path(
         self, s3_cfg: S3Config, resolved_subpath: str | None = None
     ) -> str:
-        """Build the S3 destination path '<bucket>/<prefix>/<side>/<target.name>/<smb_share>/...'."""
-        parts = [s3_cfg.prefix, self.side, self.name, self.smb_full_path, resolved_subpath]
+        """Build the S3 destination path '<bucket>/<prefix>/<plant_name>/<bay_name>/<side>/<target.name>/<smb_share>/...'."""
+        parts = [
+            s3_cfg.prefix,
+            self.plant_name,
+            self.bay_name,
+            self.side,
+            self.name,
+            self.smb_full_path,
+            resolved_subpath,
+        ]
         joined = "/".join(p for p in parts if p)
         return f"{s3_cfg.bucket}/{joined}"
 
@@ -560,11 +568,12 @@ class AppConfig(BaseModel):
         if len(self.targets) < 1:
             raise ValueError("Configuration must define at least one target")
 
-        seen_keys: set[tuple[str, str]] = set()
+        seen_keys: set[tuple[str, str, str, str]] = set()
         for target in self.targets:
             if target.target_key in seen_keys:
                 raise ValueError(
-                    f"Duplicate target name '{target.name}' for side '{target.side}'"
+                    f"Duplicate target name '{target.name}' for plant '{target.plant_name}', "
+                    f"bay '{target.bay_name}', side '{target.side}'"
                 )
             seen_keys.add(target.target_key)
 

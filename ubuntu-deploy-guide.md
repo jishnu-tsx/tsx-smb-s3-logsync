@@ -171,7 +171,7 @@ chmod 0750 "$APP_DIR/config" "$APP_DIR/logs"
    *(Note: `targets.yaml` uses raw `rclone obscure` output **without** an `8-char+` salt prefix.)*
 
 3. Ensure every target satisfies schema rules:
-   - `name`: `^[A-Za-z0-9_-]{1,64}$` (may repeat once for `TOP` and once for `BOT`, never duplicated on the same `side`)
+   - `name`: `^[A-Za-z0-9_-]{1,64}$` (unique per `(plant_name, bay_name, side)` — may repeat across different plants, bays, or `TOP`/`BOT` sides)
    - `plant_name`: mandatory non-empty string (no `/`, `\`, `.`, `..`, or control chars)
    - `bay_name`: mandatory non-empty string (no `/`, `\`, `.`, `..`, or control chars)
    - `side`: mandatory `"TOP"` or `"BOT"`
@@ -202,13 +202,13 @@ Run these directly as user **`4515283`** (**without `sudo`**) so `logs/` and tem
    ```
 
 3. **Verify:**
-   - All enabled `TOP/...` and `BOT/...` targets logged `status=ok` or `status=idle`.
-   - `./logs/runs/$(TZ=Asia/Kolkata date +%F).jsonl` shows `dst:<S3_BUCKET>/<S3_PREFIX>/<side>/<target.name>/<smb_share>/...` with **no machine IP** in the destination URI and all secrets redacted.
+   - All enabled `plant/bay/TOP/...` and `plant/bay/BOT/...` targets logged `status=ok` or `status=idle`.
+   - `./logs/runs/$(TZ=Asia/Kolkata date +%F).jsonl` shows `dst:<S3_BUCKET>/<S3_PREFIX>/<plant_name>/<bay_name>/<side>/<target.name>/<smb_share>/...` with **no machine IP** in the destination URI and all secrets redacted.
    - `./logs/pending/` was **not** created during `--dry-run`.
 
 4. **Run one live `--once` pass** (without `--dry-run`) and confirm:
-   - Objects appear in S3 under `s3://<S3_BUCKET>/<S3_PREFIX>/<side>/<target.name>/<smb_share>/...`.
-   - `./logs/pending/manifest.txt` has appended lines for each copied file (`<S3_PREFIX>/<side>/<target.name>/<smb_share>/.../<file>`).
+   - Objects appear in S3 under `s3://<S3_BUCKET>/<S3_PREFIX>/<plant_name>/<bay_name>/<side>/<target.name>/<smb_share>/...`.
+   - `./logs/pending/manifest.txt` has appended lines for each copied file (`<S3_PREFIX>/<plant_name>/<bay_name>/<side>/<target.name>/<smb_share>/.../<file>`).
 
 ---
 
@@ -328,7 +328,7 @@ cat "$APP_DIR/logs/heartbeat.log"                         # fresh ts after boot
   - At startup and every 24 hours at `TIMEZONE` midnight, prior days' CSV and JSONL files are atomically archived into `$APP_DIR/logs/audit-YYYY-MM-DD.zip` and originals are deleted; archives older than `LOG_RETENTION_DAYS` are pruned automatically.
   - Both write and rotation failures flip `audit_ok=0` in `heartbeat.log`.
 - **Pending copy manifest (`$APP_DIR/logs/pending/manifest.txt`):**
-  - Keep `logs/inflight/` private to `log_sync`. After each live `rclone copy` transferring 1+ files, S3 keys (`<S3_PREFIX>/<side>/<target.name>/<smb_share>[/<smb_subpath>][/<date_subpath>]/<file>`) are appended and `fsync`ed to `manifest.txt` (or `RESCAN <prefix>` on crash recovery).
+  - Keep `logs/inflight/` private to `log_sync`. After each live `rclone copy` transferring 1+ files, S3 keys (`<S3_PREFIX>/<plant_name>/<bay_name>/<side>/<target.name>/<smb_share>[/<smb_subpath>][/<date_subpath>]/<file>`) are appended and `fsync`ed to `manifest.txt` (or `RESCAN <prefix>` on crash recovery).
 - **Fatal exit alerts (`RestartPreventExitStatus=10 11 12 20`):**
   - Exit `20` stops `smb-s3-log-sync.service` cleanly without restarting. Attach an `OnFailure=` unit drop-in in `/etc/systemd/system/smb-s3-log-sync.service.d/alert.conf` and monitor `CRITICAL` lines in `/var/log/smb-s3-log-sync-healthcheck.log`.
 

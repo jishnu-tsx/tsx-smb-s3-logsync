@@ -116,20 +116,20 @@ class SyncScheduler:
         self._state_lock = threading.Lock()
         self._enabled_targets = [t for t in config.targets if t.enabled]
         startup_ts = time.time()
-        self._schedule: dict[tuple[str, str], dict[str, Any]] = {
+        self._schedule: dict[tuple[str, str, str, str], dict[str, Any]] = {
             t.target_key: {"next_run_at": startup_ts, "is_running": False}
             for t in self._enabled_targets
         }
         self._active_ip_counts: dict[str, int] = {}
         self._verified_creds: set[tuple[str | None, str, str | None]] = set()
         self._in_flight_unverified_creds: set[tuple[str | None, str, str | None]] = set()
-        self._idle_since: dict[tuple[str, str], float | None] = {}
-        self._last_idle_alert: dict[tuple[str, str], float] = {}
-        self._completed_once: set[tuple[str, str]] = set()
+        self._idle_since: dict[tuple[str, str, str, str], float | None] = {}
+        self._last_idle_alert: dict[tuple[str, str, str, str], float] = {}
+        self._completed_once: set[tuple[str, str, str, str]] = set()
         self._heartbeat_path = Path(self.config.global_.log_dir) / "heartbeat.log"
         self._heartbeat_interval_sec = 10.0
         self._last_heartbeat_mono = 0.0
-        self._target_deadlines: dict[tuple[str, str], float] = {}
+        self._target_deadlines: dict[tuple[str, str, str, str], float] = {}
         self._audit_write_ok = True
         self._audit_rotate_ok = True
         self._all_quarantined = False
@@ -332,7 +332,10 @@ class SyncScheduler:
 
     def run(self) -> int:
         """Run the polling scheduler until shutdown, circuit breaker trip, or --once completion."""
-        target_names = ", ".join(f"{t.side}/{t.name}" for t in self._enabled_targets)
+        target_names = ", ".join(
+            f"{t.plant_name}/{t.bay_name}/{t.side}/{t.name}"
+            for t in self._enabled_targets
+        )
         print(
             f"INFO: log_sync started targets=[{target_names}] "
             f"dry_run={self.dry_run} once={self.run_once} "
@@ -550,7 +553,7 @@ class SyncScheduler:
                         if (now_ts - last_alert) >= 6 * 3600:
                             self._last_idle_alert[tkey] = now_ts
                             print(
-                                f"WARNING: target '{target.side}/{target.name}' has been continuously idle "
+                                f"WARNING: target '{target.plant_name}/{target.bay_name}/{target.side}/{target.name}' has been continuously idle "
                                 f"for > {self.config.global_.idle_alert_hours}h — verify smb_subpath/share",
                                 file=sys.stderr,
                             )

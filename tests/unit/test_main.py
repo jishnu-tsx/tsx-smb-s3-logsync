@@ -332,7 +332,7 @@ def test_consecutive_idle_watchdog(
         run_once=True,
     )
     # Seed _idle_since 2 hours in the past
-    sched._idle_since[("TOP", "dated_t")] = time.time() - 7200
+    sched._idle_since[cfg.targets[0].target_key] = time.time() - 7200
     assert sched.run() == EXIT_OK
     err = capsys.readouterr().err
     assert "continuously idle" in err
@@ -491,9 +491,9 @@ def test_manifest_appends_copied_s3_keys_across_runs(tmp_path: Path) -> None:
 
     assert manifest_path.is_file()
     assert manifest_path.read_text(encoding="utf-8").splitlines() == [
-        "temp/jabil/TOP/aoi/shared/per_board/BOARD_01/a.jpg",
-        "temp/jabil/TOP/aoi/shared/per_board/BOARD_01/b.xml",
-        "temp/jabil/TOP/aoi/shared/per_board/BOARD_02/c.jpg",
+        "temp/jabil/plant1/bay1/TOP/aoi/shared/per_board/BOARD_01/a.jpg",
+        "temp/jabil/plant1/bay1/TOP/aoi/shared/per_board/BOARD_01/b.xml",
+        "temp/jabil/plant1/bay1/TOP/aoi/shared/per_board/BOARD_02/c.jpg",
     ]
 
 
@@ -523,15 +523,15 @@ def test_scheduler_allows_same_target_name_across_top_and_bot(tmp_path: Path) ->
     sched = SyncScheduler(cfg, _Runner(), audit, CircuitBreaker(), run_once=True)  # type: ignore[arg-type]
     assert sched.run() == EXIT_OK
     assert sorted(executed_dests) == [
-        "dst:plant-raw-logs/temp/jabil/BOT/aoi/Logs/reports/output",
-        "dst:plant-raw-logs/temp/jabil/TOP/aoi/Logs/reports/output",
+        "dst:plant-raw-logs/temp/jabil/plant1/bay1/BOT/aoi/Logs/reports/output",
+        "dst:plant-raw-logs/temp/jabil/plant1/bay1/TOP/aoi/Logs/reports/output",
     ]
     manifest_lines = sorted(
         (tmp_path / "logs" / "pending" / "manifest.txt").read_text(encoding="utf-8").splitlines()
     )
     assert manifest_lines == [
-        "temp/jabil/BOT/aoi/Logs/reports/output/sample.log",
-        "temp/jabil/TOP/aoi/Logs/reports/output/sample.log",
+        "temp/jabil/plant1/bay1/BOT/aoi/Logs/reports/output/sample.log",
+        "temp/jabil/plant1/bay1/TOP/aoi/Logs/reports/output/sample.log",
     ]
 
 
@@ -597,15 +597,15 @@ def test_inflight_wal_created_before_rclone_and_recovered_on_crash(
     audit = AuditLogger(tmp_path / "logs", "r_wal", 30, [])
     sched = SyncScheduler(cfg, _Runner(), audit, CircuitBreaker(), run_once=True)  # type: ignore[arg-type]
     assert sched.run() == EXIT_OK
-    assert observed_inflight == ["temp/jabil/TOP/aoi/shared/per_board\n"]
+    assert observed_inflight == ["temp/jabil/plant1/bay1/TOP/aoi/shared/per_board\n"]
     assert list(inflight_dir.glob("*.txt")) == []
     assert manifest_path.read_text(encoding="utf-8").splitlines() == [
-        "temp/jabil/TOP/aoi/shared/per_board/BOARD_01/img.jpg"
+        "temp/jabil/plant1/bay1/TOP/aoi/shared/per_board/BOARD_01/img.jpg"
     ]
 
     # Simulate an abrupt SIGKILL/power-cut leftover marker in logs/inflight/
     crashed_marker = inflight_dir / "20261218T000000000000Z_TOP_aoi_deadbeef.txt"
-    crashed_marker.write_text("temp/jabil/TOP/aoi/shared/per_board/2026/12/18\n", encoding="utf-8")
+    crashed_marker.write_text("temp/jabil/plant1/bay1/TOP/aoi/shared/per_board/2026/12/18\n", encoding="utf-8")
 
     # --dry-run must NOT consume leftover inflight crash markers
     class _NoopRunner:
@@ -628,8 +628,8 @@ def test_inflight_wal_created_before_rclone_and_recovered_on_crash(
     assert sched_live.run() == EXIT_OK
     assert list(inflight_dir.glob("*.txt")) == []
     assert manifest_path.read_text(encoding="utf-8").splitlines() == [
-        "temp/jabil/TOP/aoi/shared/per_board/BOARD_01/img.jpg",
-        "RESCAN temp/jabil/TOP/aoi/shared/per_board/2026/12/18",
+        "temp/jabil/plant1/bay1/TOP/aoi/shared/per_board/BOARD_01/img.jpg",
+        "RESCAN temp/jabil/plant1/bay1/TOP/aoi/shared/per_board/2026/12/18",
     ]
 
     # If manifest append fails (OSError), inflight marker MUST be retained on disk

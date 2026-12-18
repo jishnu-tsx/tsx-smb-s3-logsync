@@ -94,7 +94,7 @@ Run this checklist end-to-end on the target Ubuntu/Linux host before enabling li
   - `side` (exact `"TOP"` or `"BOT"` — **not** `"BOTTOM"` or lowercase)
   - `password_obscured` (from `rclone obscure`)
   - No top-level `global:` or `s3:` blocks (those belong in `.env`)
-  - Same `name` is allowed once under `TOP` and once under `BOT`, but never duplicated on the same `side`.
+  - Same `name` is allowed across different `(plant_name, bay_name, side)` combinations, but never duplicated within the same `(plant_name, bay_name, side)`.
 - [ ] **Run `--validate-only` inside a hardened read-only rootless container (must exit `0`):**
 
   ```bash
@@ -135,13 +135,13 @@ Run this checklist end-to-end on the target Ubuntu/Linux host before enabling li
 
   *(If using AWS profile files instead of env keys, mount `-v /opt/smb-s3-log-sync/aws:/tmp/.aws:ro,z`.)*
 - [ ] **Verify startup banner & outputs:**
-  - `INFO: log_sync started targets=[TOP/..., BOT/...] dry_run=True once=True s3_prefix=<S3_BUCKET>/<S3_PREFIX>`
+  - `INFO: log_sync started targets=[<plant>/<bay>/TOP/..., <plant>/<bay>/BOT/...] dry_run=True once=True s3_prefix=<S3_BUCKET>/<S3_PREFIX>`
   - `logs/pending/` was **not** written during `--dry-run`.
   - `logs/heartbeat.log` **was** created with `ts=...`, `overdue_at=0`, `audit_ok=1`, `active_workers=0`.
   - `logs/runs/YYYY-MM-DD.jsonl` and `logs/audit-YYYY-MM-DD.csv` recorded every target run (and at each 24-hour `TIMEZONE` midnight rollover, the previous day's CSV and JSONL files are zipped into `logs/audit-YYYY-MM-DD.zip` and fresh daily files are created).
 - [ ] **Inspect `argv_redacted` inside `logs/runs/YYYY-MM-DD.jsonl`:**
-  - Destination URI (`argv_redacted[3]`) is `dst:<S3_BUCKET>/<S3_PREFIX>/<side>/<target.name>/<smb_share>[/<smb_subpath>][/<date_subpath>]`.
-  - **Confirm machine IP (`target.ip`), `plant_name`, and `bay_name` are NOT in the S3 destination path.**
+  - Destination URI (`argv_redacted[3]`) is `dst:<S3_BUCKET>/<S3_PREFIX>/<plant_name>/<bay_name>/<side>/<target.name>/<smb_share>[/<smb_subpath>][/<date_subpath>]`.
+  - **Confirm machine IP (`target.ip`) is NOT in the S3 destination path.**
   - Verb is `copy` (never `sync`, `move`, `delete`, `purge`), `--bwlimit` and `--low-level-retries 1` are present, `--dry-run` is present.
 - [ ] **Confirm secret redaction across ALL log files:**
   - `grep` for your plaintext AWS keys, obscured SMB passwords, and raw S3 values inside `logs/audit-*.csv`, `logs/runs/*.jsonl`, and `logs/heartbeat.log` — **zero matches**.
@@ -166,10 +166,10 @@ Run this checklist end-to-end on the target Ubuntu/Linux host before enabling li
 
 - [ ] **Verify `/opt/smb-s3-log-sync/logs/pending/manifest.txt` and WAL cleanup:**
   - Single append-only file shared across all runs (written after each `rclone copy` only when files were actually transferred).
-  - One S3 key per line: `<S3_PREFIX>/<side>/<target.name>/<smb_share>[/<smb_subpath>][/<date_subpath>]/<file_rel_path>` (or `RESCAN <prefix>` promoted on startup if a previous run died mid-transfer, no bucket prefix, no IP, no JSON).
+  - One S3 key per line: `<S3_PREFIX>/<plant_name>/<bay_name>/<side>/<target.name>/<smb_share>[/<smb_subpath>][/<date_subpath>]/<file_rel_path>` (or `RESCAN <prefix>` promoted on startup if a previous run died mid-transfer, no bucket prefix, no IP, no JSON).
   - `/opt/smb-s3-log-sync/logs/inflight/` is private to `log_sync` and should be empty once a cycle finishes (never read by the external post-processor).
 - [ ] **Verify objects landed in S3 under the exact expected keys:**
-  - `s3://<S3_BUCKET>/<S3_PREFIX>/<side>/<target.name>/<smb_share>/...` mirroring the machine share layout with **no IP directory**.
+  - `s3://<S3_BUCKET>/<S3_PREFIX>/<plant_name>/<bay_name>/<side>/<target.name>/<smb_share>/...` mirroring the machine share layout with **no IP directory**.
 
 ---
 

@@ -183,11 +183,13 @@ def test_env_fallbacks_and_max_age_precedence(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_build_s3_dest_path_machine_scoped() -> None:
-    """Builds <bucket>/<prefix>/<side>/<target.name>/<smb_share>/... without machine IP."""
+    """Builds <bucket>/<prefix>/<plant_name>/<bay_name>/<side>/<target.name>/<smb_share>/... without machine IP."""
     s3 = S3Config.model_validate(make_s3_dict(prefix="prod/line1"))
     t1 = TargetConfig.model_validate(
         make_target_dict(
             name="aoi_01",
+            plant_name="plantA",
+            bay_name="bay2",
             side="TOP",
             ip="10.10.1.11",
             smb_share="LogsShare",
@@ -197,6 +199,8 @@ def test_build_s3_dest_path_machine_scoped() -> None:
     t2 = TargetConfig.model_validate(
         make_target_dict(
             name="aoi_01",
+            plant_name="plantA",
+            bay_name="bay2",
             side="BOT",
             ip="10.10.1.12",
             smb_share="LogsShare",
@@ -205,13 +209,13 @@ def test_build_s3_dest_path_machine_scoped() -> None:
     )
     p1 = t1.build_s3_dest_path(s3)
     p2 = t2.build_s3_dest_path(s3)
-    assert p1 == "plant-raw-logs/prod/line1/TOP/aoi_01/LogsShare/reports/output"
-    assert p2 == "plant-raw-logs/prod/line1/BOT/aoi_01/LogsShare/reports/output"
+    assert p1 == "plant-raw-logs/prod/line1/plantA/bay2/TOP/aoi_01/LogsShare/reports/output"
+    assert p2 == "plant-raw-logs/prod/line1/plantA/bay2/BOT/aoi_01/LogsShare/reports/output"
     assert p1 != p2
     assert "10.10.1.11" not in p1
     assert "10.10.1.12" not in p2
     assert t1.build_s3_dest_path(s3, "2026-12-16") == (
-        "plant-raw-logs/prod/line1/TOP/aoi_01/LogsShare/reports/output/2026-12-16"
+        "plant-raw-logs/prod/line1/plantA/bay2/TOP/aoi_01/LogsShare/reports/output/2026-12-16"
     )
 
 
@@ -331,7 +335,7 @@ def test_password_obscured_required_and_masked() -> None:
 
 
 def test_rejects_duplicates_unknown_keys_and_disabled_only() -> None:
-    """Rejects duplicate (side, name), extra keys, and all-disabled targets; allows same name on TOP vs BOT."""
+    """Rejects duplicate (plant_name, bay_name, side, name), extra keys, and all-disabled targets."""
     with pytest.raises(ValidationError, match="Duplicate target name"):
         make_app_config(
             targets=[
@@ -342,11 +346,16 @@ def test_rejects_duplicates_unknown_keys_and_disabled_only() -> None:
 
     cfg_both_sides = make_app_config(
         targets=[
-            make_target_dict(name="aoi", side="TOP", ip="10.10.1.11"),
-            make_target_dict(name="aoi", side="BOT", ip="10.10.1.12"),
+            make_target_dict(name="aoi", plant_name="plant1", bay_name="bay1", side="TOP", ip="10.10.1.11"),
+            make_target_dict(name="aoi", plant_name="plant1", bay_name="bay1", side="BOT", ip="10.10.1.12"),
+            make_target_dict(name="aoi", plant_name="plant1", bay_name="bay2", side="TOP", ip="10.10.1.13"),
         ]
     )
-    assert [(t.side, t.name) for t in cfg_both_sides.targets] == [("TOP", "aoi"), ("BOT", "aoi")]
+    assert [t.target_key for t in cfg_both_sides.targets] == [
+        ("plant1", "bay1", "TOP", "aoi"),
+        ("plant1", "bay1", "BOT", "aoi"),
+        ("plant1", "bay2", "TOP", "aoi"),
+    ]
 
     with pytest.raises(ValidationError):
         AppConfig.model_validate({"unknown_key": 123, "targets": [make_target_dict()]})
