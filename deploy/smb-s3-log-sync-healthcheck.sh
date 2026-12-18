@@ -24,7 +24,7 @@ HEALTHCHECK_LOG="${HEALTHCHECK_LOG:-$([[ $EUID -eq 0 ]] && echo /var/log/smb-s3-
 MAX_FAILS="${MAX_FAILS:-3}"                               # Consecutive failed checks before recovery
 MAX_HEARTBEAT_AGE_SEC="${MAX_HEARTBEAT_AGE_SEC:-45}"       # Max allowed age of heartbeat ts (main.py writes every 10s)
 START_GRACE_SEC="${START_GRACE_SEC:-60}"                  # Skip checks for newly started service
-MAX_RESTARTS_PER_WINDOW="${MAX_RESTARTS_PER_WINDOW:-3}"   # Hard cap on healthcheck-triggered restarts
+MAX_RESTARTS_PER_WINDOW="${MAX_RESTARTS_PER_WINDOW:-6}"   # Hard cap on healthcheck-triggered restarts
 RESTART_WINDOW_SEC="${RESTART_WINDOW_SEC:-3600}"          # Sliding window for restart cap (1 hour)
 CMD_TIMEOUT_SEC="${CMD_TIMEOUT_SEC:-10}"                  # Prevent systemctl calls from hanging
 
@@ -267,8 +267,13 @@ reset_fails
 
 log_msg ERROR "Threshold reached (${fails}/${MAX_FAILS}: ${reason_str}). Triggering recovery via systemctl kill (${SERVICE_NAME})."
 
-if run_systemctl kill --kill-who=all -s SIGKILL "$SERVICE_NAME" >/dev/null 2>&1; then
+if kill_out=$(run_systemctl kill --kill-who=all -s SIGKILL "$SERVICE_NAME" 2>&1); then
     log_msg INFO "Sent SIGKILL to '${SERVICE_NAME}' cgroup; systemd will restart it via Restart=on-failure."
+elif ! kill -0 "$main_pid" 2>/dev/null || [[ "$(run_systemctl show -p MainPID --value "$SERVICE_NAME" 2>/dev/null || true)" != "$main_pid" ]]; then
+    # systemd may return ESRCH ("Failed to send signal SIGKILL to auxiliary processes") if MainPID/children exited mid-kill
+    log_msg INFO "Sent SIGKILL to '${SERVICE_NAME}' (PID ${main_pid} terminated; systemd reported: ${kill_out})."
+elif kill_main_out=$(run_systemctl kill --kill-who=main -s SIGKILL "$SERVICE_NAME" 2>&1); then
+    log_msg INFO "Sent SIGKILL to '${SERVICE_NAME}' main PID ${main_pid} via fallback (all-kill error: ${kill_out})."
 else
-    log_msg CRITICAL "Failed to execute 'systemctl kill --kill-who=all -s SIGKILL ${SERVICE_NAME}'."
+    log_msg CRITICAL "Failed to execute 'systemctl kill -s SIGKILL ${SERVICE_NAME}': all='${kill_out}' main='${kill_main_out}'."
 fi

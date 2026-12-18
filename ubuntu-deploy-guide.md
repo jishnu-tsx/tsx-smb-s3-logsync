@@ -31,6 +31,7 @@ timedatectl status      # Confirm "System clock synchronized: yes" (required for
 ### 1.2 Set `APP_DIR` & Resolve Numeric Username (`4515283`)
 
 > **Why numeric username `4515283` needs explicit UID/GID resolution:**
+>
 > - `chown 4515283:...` treats an all-digit name as a **numeric UID**, NOT a username lookup.
 > - `systemd` `User=4515283` also treats all-digit values as a **numeric UID**, NOT a username lookup.
 > - Always resolve `SVC_UID` / `SVC_GID` by matching column 1 (`$1 == "4515283"`) in `getent passwd`.
@@ -69,10 +70,13 @@ sudo chown -R "${SVC_UID}:${SVC_GID}" "$APP_DIR"
 ### 1.4 Verify Network Connectivity
 
 - Each factory machine's SMB port (`445/tcp`):
+
   ```bash
   nc -zv -w 3 10.10.1.11 445
   ```
+
 - S3 endpoint (`443/tcp` or custom `S3_ENDPOINT`):
+
   ```bash
   curl -I --max-time 5 https://s3.ap-south-1.amazonaws.com
   ```
@@ -300,6 +304,7 @@ cat "$APP_DIR/logs/heartbeat.log"                         # fresh ts after boot
    ```
 
 4. **Verify 3-strike hang detection & automatic `systemd` restart (staging test):**
+
    ```bash
    MAIN_PID=$(systemctl show -p MainPID --value smb-s3-log-sync.service)
    sudo kill -STOP "$MAIN_PID"
@@ -311,6 +316,7 @@ cat "$APP_DIR/logs/heartbeat.log"                         # fresh ts after boot
    ```
 
 5. **Verify manual-stop protection:**
+
    ```bash
    sudo systemctl stop smb-s3-log-sync.service
    for i in 1 2 3 4; do sudo /usr/local/sbin/smb-s3-log-sync-healthcheck.sh; done
@@ -358,3 +364,9 @@ cat "$APP_DIR/logs/heartbeat.log"                         # fresh ts after boot
    - Daily audit JSONL: `tail -f "$APP_DIR/logs/runs/$(TZ=Asia/Kolkata date +%F).jsonl"`
    - Heartbeat state: `cat "$APP_DIR/logs/heartbeat.log"`
    - Healthcheck log: `tail -n 50 /var/log/smb-s3-log-sync-healthcheck.log`
+
+sed "s|^APP_DIR=.*|APP_DIR=\"\${APP_DIR:-${APP_DIR}}\"|" \
+  "$APP_DIR/deploy/smb-s3-log-sync-healthcheck.sh" | \
+  sudo tee /usr/local/sbin/smb-s3-log-sync-healthcheck.sh >/dev/null
+sudo chown root:root /usr/local/sbin/smb-s3-log-sync-healthcheck.sh
+sudo chmod 0750 /usr/local/sbin/smb-s3-log-sync-healthcheck.sh
