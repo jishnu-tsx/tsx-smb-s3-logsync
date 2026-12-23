@@ -1043,3 +1043,132 @@ def test_scheduler_triggers_daily_log_rotation(tmp_path: Path) -> None:
 
     assert (logs_dir / f"audit-{today_str}.csv").is_file()
     assert (runs_dir / f"{today_str}.jsonl").is_file()
+
+
+def test_scheduler_skips_non_overlapping_rollover_subpath(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """At 00:35 IST with max_age=20m, yesterday's rollover subpath is skipped before inflight marker or rclone."""
+    from datetime import datetime as real_datetime
+    from datetime import timezone
+    from zoneinfo import ZoneInfo
+
+    import log_sync.main as main_mod
+
+    ist = ZoneInfo("Asia/Kolkata")
+    fixed_utc = real_datetime(2026, 12, 22, 0, 35, 0, tzinfo=ist).astimezone(timezone.utc)
+
+    class _FrozenDatetime(real_datetime):
+        @classmethod
+        def now(cls, tz=None):  # type: ignore[override]
+            return fixed_utc if tz is None else fixed_utc.astimezone(tz)
+
+    monkeypatch.setattr(main_mod, "datetime", _FrozenDatetime)
+
+    cfg = make_app_config(
+        targets=[
+            make_target_dict(
+                name="aoi_roll",
+                smb_share="shared",
+                smb_subpath="per_board",
+                date_format="%Y/%m/%d",
+                rollover_window_min=60,
+                polling_interval_sec=300,
+                max_age="20m",
+                min_age="90s",
+                timeout_sec=180,
+                max_depth=2,
+                subfolder_prefixes=["mA"],
+                subfolder_date_format="%Y-%m-%d-%H-%M",
+            )
+        ],
+        tmp_path=tmp_path,
+    )
+
+    executed_sources: list[str] = []
+    inflight_dir = tmp_path / "logs" / "inflight"
+    seen_inflight_during_runs: list[list[str]] = []
+
+    class _Runner:
+        def terminate_all_active(self, grace_sec: float = 5.0) -> None:
+            pass
+
+        def execute(self, inv, timeout_sec, missing_is_idle, shutdown_event):
+            executed_sources.append(inv.argv[2])
+            seen_inflight_during_runs.append(
+                [p.read_text(encoding="utf-8").strip() for p in inflight_dir.glob("*.txt")]
+            )
+            return _ok_result("ok")
+
+    audit = AuditLogger(tmp_path / "logs", "r_roll", 30, [])
+    sched = SyncScheduler(cfg, _Runner(), audit, CircuitBreaker(), run_once=True)  # type: ignore[arg-type]
+    assert sched.run() == EXIT_OK
+
+    assert executed_sources == ["src:shared/per_board/2026/12/22"]
+    assert seen_inflight_during_runs == [
+        ["production/line1/plant1/bay1/TOP/aoi_roll/shared/per_board/2026/12/22"]
+    ]
+    assert list(inflight_dir.glob("*.txt")) == []
+
+
+def test_scheduler_all_subpaths_skipped_does_not_verify_cred_or_poison_idle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When every subpath is skipped locally (00:01 with min_age=5m), _verified_creds and _idle_since stay untouched."""
+    from datetime import datetime as real_datetime
+    from datetime import timezone
+    from zoneinfo import ZoneInfo
+
+    import log_sync.main as main_mod
+
+    ist = ZoneInfo("Asia/Kolkata")
+    fixed_utc = real_datetime(2026, 12, 23, 0, 1, 0, tzinfo=ist).astimezone(timezone.utc)
+
+    class _FrozenDatetime(real_datetime):
+        @classmethod
+        def now(cls, tz=None):  # type: ignore[override]
+            return fixed_utc if tz is None else fixed_utc.astimezone(tz)
+
+    monkeypatch.setattr(main_mod, "datetime", _FrozenDatetime)
+
+    cfg = make_app_config(
+        targets=[
+            make_target_dict(
+                name="aoi_midnight",
+                smb_share="shared",
+                smb_subpath="per_board",
+                date_format="%Y-%m-%d",
+                rollover_window_min=0,
+                polling_interval_sec=300,
+                max_age="20m",
+                min_age="5m",
+                timeout_sec=180,
+                max_depth=2,
+                subfolder_prefixes=["mA"],
+                subfolder_date_format="%Y-%m-%d-%H-%M-%S",
+            )
+        ],
+        tmp_path=tmp_path,
+    )
+
+    calls = 0
+
+    class _Runner:
+        def terminate_all_active(self, grace_sec: float = 5.0) -> None:
+            pass
+
+        def execute(self, inv, timeout_sec, missing_is_idle, shutdown_event):
+            nonlocal calls
+            calls += 1
+            return _ok_result("ok")
+
+    audit = AuditLogger(tmp_path / "logs", "r_skip", 30, [])
+    sched = SyncScheduler(cfg, _Runner(), audit, CircuitBreaker(), run_once=True)  # type: ignore[arg-type]
+    assert sched.run() == EXIT_OK
+
+    t = cfg.targets[0]
+    assert calls == 0
+    assert t.credential_key not in sched._verified_creds
+    assert t.credential_key not in sched._in_flight_unverified_creds
+    assert t.target_key not in sched._idle_since
+    assert t.target_key in sched._completed_once

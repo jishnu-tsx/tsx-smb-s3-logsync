@@ -1,0 +1,196 @@
+# Test targets matching generate_smb_test_data.py
+# Share C:\LogSyncTest on Windows as "LogSyncTest" and replace:
+#   - ip
+#   - domain (null for local Windows account, or your AD domain)
+#   - username
+#   - password_obscured  (generate via: rclone obscure "<password>")
+# Keep your existing global: and s3: sections above targets: if merging into your main config.
+
+targets:
+  # ---------------------------------------------------------------------------
+  # Test 1: High-density per-board folder pruning (prefix + timestamp)
+  # Matches: aoi_high_density/<YYYY-MM-DD>/AOI010M01[@$@]YYYY-MM-DD-HH-MM-SS/*
+  #          aoi_high_density/<YYYY-MM-DD>/AOI020M02[@$@]YYYY-MM-DD-HH-MM-SS/*
+  # Verifies: depth-1 prefix + time pruning, [@$@] escaping, %S -> [0-9][0-9],
+  #           --no-traverse (no --fast-list), min_age holdoff, exclude_patterns,
+  #           no depth-1 stray-file leak, and yesterday rollover skip.
+  # ---------------------------------------------------------------------------
+  - name: "aoi_high_density_test"
+    plant_name: "plant1"
+    bay_name: "bay1"
+    side: "BOT"                     # TOP | BOT
+    enabled: true
+    daily_append: false             # subfolder_* active => --no-traverse + --update + --use-server-modtime (no --fast-list)
+    ip: "REPLACE_WINDOWS_IP"
+    port: 445
+    domain: null                    # Local Windows account => bad creds quarantine ONLY this target
+    username: "REPLACE_USERNAME"
+    password_obscured: "REPLACE_OBSCURED_PASSWORD"
+    smb_share: "LogSyncTest"
+    smb_subpath: "aoi_high_density"
+    date_format: "%Y-%m-%d"         # Matches generate_smb_test_data.py day folder
+    rollover_window_min: 30         # Satisfies rollover*60 (1800) >= polling (600) + min_age (15) + timeout (300)
+    max_depth: 2                    # Mandatory 2 so rclone prunes at depth 1 and copies files at depth 2
+    subfolder_prefixes:
+      - "AOI010M01[@$@]"
+      - "AOI020M02[@$@]"
+    subfolder_date_format: "%Y-%m-%d-%H-%M-%S"
+    file_extensions:
+      - "xml"
+      - "jpg"
+      - "txt"
+    exclude_patterns:
+      - "temp/"
+      - "backup/"
+    polling_interval_sec: 600       # Prod cadence (lower to 60 for rapid interactive testing)
+    max_age: "20m"                  # Covers 10m interval + up to 5m runtime + buffer
+    min_age: "15s"                  # Holds off brand-new folders still being written
+    bwlimit: "10M"
+    transfers: 2                    # Prod cap
+    checkers: 4                     # Prod cap
+    contimeout_sec: 15
+    idle_timeout_sec: 60
+    timeout_sec: 300                # Prod 5m hard kill timeout
+
+  # ---------------------------------------------------------------------------
+  # Test 2: Time-only suffix pruning without subfolder_prefixes (leading *)
+  # Matches: suffix_time_only/<YYYY-MM-DD>/board1001-HH-MM-SS/*
+  # Verifies: empty subfolder_prefixes => + /*-HH-MM-[0-9][0-9]*/, delimiter safety
+  # ---------------------------------------------------------------------------
+  - name: "board_suffix_time_test"
+    plant_name: "plant1"
+    bay_name: "bay1"
+    side: "TOP"
+    enabled: true
+    daily_append: false
+    ip: "REPLACE_WINDOWS_IP"
+    port: 445
+    domain: null
+    username: "REPLACE_USERNAME"
+    password_obscured: "REPLACE_OBSCURED_PASSWORD"
+    smb_share: "LogSyncTest"
+    smb_subpath: "suffix_time_only"
+    date_format: "%Y-%m-%d"
+    rollover_window_min: 30         # 1800 >= 300 + 10 + 180
+    max_depth: 2
+    subfolder_prefixes: []          # Empty => leading * wildcard (+ /*-HH-MM-[0-9][0-9]*/)
+    subfolder_date_format: "-%H-%M-%S"
+    file_extensions:
+      - "xml"
+      - "csv"
+    exclude_patterns: []
+    polling_interval_sec: 300
+    max_age: "20m"
+    min_age: "10s"
+    bwlimit: "4M"
+    transfers: 2
+    checkers: 4
+    contimeout_sec: 15
+    idle_timeout_sec: 60
+    timeout_sec: 180
+
+  # ---------------------------------------------------------------------------
+  # Test 3 (Regression): Flat log folder (daily_append: false, max_depth: 1)
+  # Matches: spi_flat/reports/output/*.{xml,csv}
+  # ---------------------------------------------------------------------------
+  - name: "spi_line1_01"
+    plant_name: "plant1"
+    bay_name: "bay1"
+    side: "TOP"
+    enabled: true
+    daily_append: false
+    ip: "REPLACE_WINDOWS_IP"
+    port: 445
+    domain: null
+    username: "REPLACE_USERNAME"
+    password_obscured: "REPLACE_OBSCURED_PASSWORD"
+    smb_share: "LogSyncTest"
+    smb_subpath: "spi_flat/reports/output"
+    date_format: null
+    rollover_window_min: 0
+    max_depth: 1
+    file_extensions:
+      - "xml"
+      - "csv"
+    exclude_patterns: []
+    polling_interval_sec: 300
+    max_age: null
+    min_age: "90s"
+    bwlimit: "4M"
+    transfers: 2
+    checkers: 4
+    contimeout_sec: 15
+    idle_timeout_sec: 60
+    timeout_sec: 180
+
+  # ---------------------------------------------------------------------------
+  # Test 4 (Regression): Continuously appended daily log (daily_append: true)
+  # Matches: pnp_daily/output/<YYYY-MM-DD>/*.{txt,log}
+  # ---------------------------------------------------------------------------
+  - name: "pnp_line1_02"
+    plant_name: "plant1"
+    bay_name: "bay1"
+    side: "TOP"
+    enabled: true
+    daily_append: true
+    ip: "REPLACE_WINDOWS_IP"
+    port: 445
+    domain: null
+    username: "REPLACE_USERNAME"
+    password_obscured: "REPLACE_OBSCURED_PASSWORD"
+    smb_share: "LogSyncTest"
+    smb_subpath: "pnp_daily/output"
+    date_format: "%Y-%m-%d"
+    rollover_window_min: 60         # 3600 >= 300 + 0 + 180
+    max_depth: 1
+    file_extensions:
+      - "txt"
+      - "log"
+    exclude_patterns: []
+    polling_interval_sec: 300
+    max_age: null
+    min_age: null                   # Mandatory null when daily_append: true
+    bwlimit: "4M"
+    transfers: 1
+    checkers: 2
+    contimeout_sec: 15
+    idle_timeout_sec: 60
+    timeout_sec: 180
+
+  # ---------------------------------------------------------------------------
+  # Test 5 (Regression): Nested max_depth: 2 WITHOUT subfolder_* (auto --fast-list)
+  # Matches: aoi_classic/data/<YY>/<MM>/<board_folder>/*.{jpg,pgm}
+  # ---------------------------------------------------------------------------
+  - name: "aoi_line1_03"
+    plant_name: "plant1"
+    bay_name: "bay1"
+    side: "BOT"
+    enabled: true
+    daily_append: false
+    ip: "REPLACE_WINDOWS_IP"
+    port: 445
+    domain: null
+    username: "REPLACE_USERNAME"
+    password_obscured: "REPLACE_OBSCURED_PASSWORD"
+    smb_share: "LogSyncTest"
+    smb_subpath: "aoi_classic/data"
+    date_format: "%y/%m"
+    rollover_window_min: 90         # 5400 >= 300 + 10 + 240
+    max_depth: 2
+    subfolder_prefixes: []
+    subfolder_date_format: null
+    file_extensions:
+      - "jpg"
+      - "pgm"
+    exclude_patterns:
+      - "temp/"
+      - "backup/"
+    polling_interval_sec: 300
+    max_age: null
+    min_age: "10s"
+    bwlimit: "4M"
+    transfers: 2
+    checkers: 4
+    contimeout_sec: 15
+    idle_timeout_sec: 60
+    timeout_sec: 240

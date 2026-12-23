@@ -12,7 +12,7 @@ import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
@@ -21,9 +21,11 @@ from pydantic import SecretStr
 from log_sync.config import (
     FORBIDDEN_RCLONE_VERBS,
     RCLONE_EXIT_DIR_NOT_FOUND,
+    STRFTIME_DIRECTIVE_RE,
     GlobalConfig,
     S3Config,
     TargetConfig,
+    duration_to_seconds,
     normalize_rel_path,
 )
 
@@ -147,6 +149,156 @@ class CircuitBreaker:
             return target.credential_key in self._quarantined_creds
 
 
+_RCLONE_GLOB_SPECIAL_RE = re.compile(r"([\\*?\[\]{}])")
+_SUBSECOND_TOKEN_RE = re.compile(r"(%%|%[-#_0^]?S|%f)")
+_SUBFOLDER_CLOCK_SLACK = timedelta(minutes=2)
+MAX_SUBFOLDER_FILTER_RULES = 1000
+
+
+def _escape_rclone_glob(literal: str) -> str:
+    """Escape rclone filter glob metacharacters so literals match verbatim."""
+    return _RCLONE_GLOB_SPECIAL_RE.sub(r"\\\1", literal)
+
+
+def _format_subfolder_stem(dt: datetime, fmt: str) -> str:
+    """Render strftime format into an rclone glob stem with seconds wildcarded."""
+    parts: list[str] = []
+    for token in _SUBSECOND_TOKEN_RE.split(fmt):
+        if not token:
+            continue
+        if token == "%%":
+            parts.append("%")
+        elif token in ("%S", "%0S", "%^S"):
+            parts.append("[0-9][0-9]")
+        elif token in ("%-S", "%#S", "%_S", "%f"):
+            parts.append("*")
+        else:
+            parts.append(_escape_rclone_glob(dt.strftime(token)))
+    return "".join(parts)
+
+
+def _step_and_floor(dt: datetime, fmt: str) -> tuple[timedelta, datetime]:
+    """Choose minute/hour/day step and floor dt to match subfolder_date_format."""
+    directives = {
+        m.group(1)[-1] for m in STRFTIME_DIRECTIVE_RE.finditer(fmt) if m.group(1)
+    }
+    if directives & {"M", "R"}:
+        return timedelta(minutes=1), dt.replace(second=0, microsecond=0)
+    if directives & {"H", "I"}:
+        return timedelta(hours=1), dt.replace(minute=0, second=0, microsecond=0)
+    return timedelta(days=1), dt.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def resolve_subfolder_filters(
+    target: TargetConfig,
+    now_utc: datetime,
+    tz_name: str,
+    eff_max_age: str,
+    resolved_subpath: str | None = None,
+) -> list[str] | None:
+    """Build depth-1 folder-pruning rclone --filter rules for matching board subfolders.
+
+    Returns:
+        - ``None`` when depth-1 subfolder pruning is disabled (neither
+          ``subfolder_prefixes`` nor ``subfolder_date_format`` is set, or an
+          oversized backfill without ``subfolder_prefixes`` exceeds
+          ``MAX_SUBFOLDER_FILTER_RULES``).
+        - ``[]`` when pruning is active but ``resolved_subpath`` does not overlap
+          any time bucket in the padded window (caller should skip this subpath).
+        - A non-empty list of ``--filter`` strings ending with ``"- /*/"``.
+    """
+    if not target.subfolder_prefixes and not target.subfolder_date_format:
+        return None
+
+    escaped_prefixes = (
+        [_escape_rclone_glob(p) for p in target.subfolder_prefixes]
+        if target.subfolder_prefixes
+        else ["*"]
+    )
+
+    if target.subfolder_date_format:
+        fmt = target.subfolder_date_format
+        tz = ZoneInfo(tz_name)
+        max_age_td = timedelta(seconds=duration_to_seconds(eff_max_age))
+        min_age_td = (
+            timedelta(seconds=duration_to_seconds(target.min_age))
+            if target.min_age is not None
+            else timedelta(0)
+        )
+
+        # Compute bounds in UTC so DST transitions in tz_name cannot shift the window.
+        start_local = (now_utc - max_age_td - _SUBFOLDER_CLOCK_SLACK).astimezone(tz)
+        end_local = (now_utc - min_age_td + _SUBFOLDER_CLOCK_SLACK).astimezone(tz)
+        step, start_floored = _step_and_floor(start_local, fmt)
+        _, end_floored = _step_and_floor(end_local, fmt)
+
+        stems: list[str] = []
+        seen: set[str] = set()
+        check_subpath = bool(target.date_format and resolved_subpath is not None)
+
+        if step == timedelta(days=1):
+            # Step by local calendar date so 23-hour DST spring-forward days are never skipped.
+            cur_date = start_floored.date()
+            end_date = max(cur_date, end_floored.date())
+            while cur_date <= end_date:
+                cur_local = datetime(cur_date.year, cur_date.month, cur_date.day, tzinfo=tz)
+                if not check_subpath or (
+                    normalize_rel_path(cur_local.strftime(target.date_format)) == resolved_subpath  # type: ignore[arg-type]
+                ):
+                    stem = _format_subfolder_stem(cur_local, fmt)
+                    if stem not in seen:
+                        seen.add(stem)
+                        stems.append(stem)
+                cur_date += timedelta(days=1)
+        else:
+            cur_utc = start_floored.astimezone(timezone.utc)
+            end_utc = max(cur_utc, end_floored.astimezone(timezone.utc))
+            while cur_utc <= end_utc:
+                cur_local = cur_utc.astimezone(tz)
+                if not check_subpath or (
+                    normalize_rel_path(cur_local.strftime(target.date_format)) == resolved_subpath  # type: ignore[arg-type]
+                ):
+                    stem = _format_subfolder_stem(cur_local, fmt)
+                    if stem not in seen:
+                        seen.add(stem)
+                        stems.append(stem)
+                cur_utc += step
+
+        if not stems:
+            return []
+
+        if len(escaped_prefixes) * len(stems) * 2 > MAX_SUBFOLDER_FILTER_RULES:
+            if target.subfolder_prefixes and len(escaped_prefixes) * 2 <= MAX_SUBFOLDER_FILTER_RULES:
+                stems = [""]
+            else:
+                return None
+    else:
+        if len(escaped_prefixes) * 2 > MAX_SUBFOLDER_FILTER_RULES:
+            return None
+        stems = [""]
+
+    if not target.file_extensions:
+        ext_glob = "*"
+    elif len(target.file_extensions) == 1:
+        ext_glob = f"*.{target.file_extensions[0]}"
+    else:
+        ext_glob = "*.{" + ",".join(target.file_extensions) + "}"
+
+    rules: list[str] = []
+    for ep in escaped_prefixes:
+        for stem in stems:
+            # Collapse unescaped consecutive '*' (e.g. from %f/%-S or ep='*') so we
+            # never accidentally emit '**' which matches across '/' boundaries.
+            full_stem = re.sub(r"(?<!\\)\*{2,}", "*", f"{ep}{stem}*")
+            # Directory rule lets rclone descend into matching depth-1 folders.
+            rules.append(f"+ /{full_stem}/")
+            # File rule MUST precede `- /*/` because rclone compiles `- /*/`
+            # into both a directory filter and a file filter (`- ^[^/]*/.*$`).
+            rules.append(f"+ /{full_stem}/{ext_glob}")
+    rules.append("- /*/")
+    return rules
+
+
 def resolve_folder_subpaths(
     target: TargetConfig,
     now_utc: datetime,
@@ -234,6 +386,7 @@ def build_copy_invocation(
     dry_run: bool,
     base_env: Mapping[str, str],
     max_age_override: str | None = None,
+    now_utc: datetime | None = None,
 ) -> RcloneInvocation:
     """Build a verified, mode-aware `rclone copy` invocation."""
     pw = target.password_obscured
@@ -245,6 +398,18 @@ def build_copy_invocation(
     source_uri = f"src:{src_sub}"
     dest_uri = f"dst:{target.build_s3_dest_path(s3_cfg, resolved_subpath)}"
     eff_max_age = target.effective_max_age(global_cfg, override=max_age_override)
+
+    subfolder_filters = resolve_subfolder_filters(
+        target=target,
+        now_utc=now_utc if now_utc is not None else datetime.now(timezone.utc),
+        tz_name=global_cfg.timezone,
+        eff_max_age=eff_max_age,
+        resolved_subpath=resolved_subpath,
+    )
+    if subfolder_filters is not None and len(subfolder_filters) == 0:
+        raise ValueError(
+            f"Target '{target.name}' has no matching subfolder window for subpath '{resolved_subpath}'"
+        )
 
     argv: list[str] = [
         global_cfg.rclone_binary,
@@ -287,6 +452,12 @@ def build_copy_invocation(
             "0",
             "--ignore-size",
         ])
+    elif subfolder_filters:
+        argv.extend([
+            "--no-traverse",
+            "--update",
+            "--use-server-modtime",
+        ])
     else:
         argv.extend([
             "--update",
@@ -302,8 +473,12 @@ def build_copy_invocation(
 
     for pattern in target.exclude_patterns:
         argv.extend(["--filter", f"- {pattern}"])
-    for ext in target.file_extensions:
-        argv.extend(["--filter", f"+ *.{ext}"])
+    if subfolder_filters:
+        for rule in subfolder_filters:
+            argv.extend(["--filter", rule])
+    else:
+        for ext in target.file_extensions:
+            argv.extend(["--filter", f"+ *.{ext}"])
     argv.extend(["--filter", "- *"])
 
     if dry_run:
@@ -320,6 +495,12 @@ def build_copy_invocation(
         assert "--s3-upload-cutoff" in argv and argv[argv.index("--s3-upload-cutoff") + 1] == "0"
         assert "--ignore-size" in argv
         assert "--min-age" not in argv
+    elif subfolder_filters:
+        assert target.max_depth != 1
+        assert "- /*/" in argv
+        assert "--no-traverse" in argv
+        assert "--fast-list" not in argv
+        assert "--update" in argv and "--use-server-modtime" in argv
     else:
         assert "--no-traverse" not in argv
         assert "--update" in argv and "--use-server-modtime" in argv

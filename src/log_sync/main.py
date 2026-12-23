@@ -42,6 +42,7 @@ from log_sync.runner import (
     SubprocessRunner,
     build_copy_invocation,
     resolve_folder_subpaths,
+    resolve_subfolder_filters,
 )
 
 
@@ -442,18 +443,33 @@ class SyncScheduler:
             ):
                 return
 
+            now_utc = datetime.now(timezone.utc)
             subpaths = resolve_folder_subpaths(
                 target,
-                datetime.now(timezone.utc),
+                now_utc,
                 self.config.global_.timezone,
             )
             missing_is_idle = target.date_format is not None
             had_lockout = False
             all_idle = True
+            ran_any = False
+            eff_max_age = target.effective_max_age(
+                self.config.global_, override=self.max_age_override
+            )
 
             for subpath in subpaths:
                 if self.circuit_breaker.is_tripped() or self.shutdown_event.is_set():
                     break
+
+                subfolder_filters = resolve_subfolder_filters(
+                    target=target,
+                    now_utc=now_utc,
+                    tz_name=self.config.global_.timezone,
+                    eff_max_age=eff_max_age,
+                    resolved_subpath=subpath,
+                )
+                if subfolder_filters is not None and len(subfolder_filters) == 0:
+                    continue
 
                 inflight_path: Path | None = None
                 if not self.dry_run:
@@ -467,7 +483,9 @@ class SyncScheduler:
                     dry_run=self.dry_run,
                     base_env=self.base_env,
                     max_age_override=self.max_age_override,
+                    now_utc=now_utc,
                 )
+                ran_any = True
                 res = self.runner.execute(
                     invocation,
                     timeout_sec=target.timeout_sec,
@@ -537,29 +555,31 @@ class SyncScheduler:
                     break
 
             with self._state_lock:
-                if not had_lockout and not self.shutdown_event.is_set():
-                    self._verified_creds.add(target.credential_key)
-
-                now_ts = time.time()
                 tkey = target.target_key
-                if missing_is_idle and all_idle and not had_lockout:
-                    if self._idle_since.get(tkey) is None:
-                        self._idle_since[tkey] = now_ts
-                    idle_start = self._idle_since[tkey]
-                    assert idle_start is not None
-                    idle_threshold = self.config.global_.idle_alert_hours * 3600
-                    if (now_ts - idle_start) >= idle_threshold:
-                        last_alert = self._last_idle_alert.get(tkey, 0.0)
-                        if (now_ts - last_alert) >= 6 * 3600:
-                            self._last_idle_alert[tkey] = now_ts
-                            print(
-                                f"WARNING: target '{target.plant_name}/{target.bay_name}/{target.side}/{target.name}' has been continuously idle "
-                                f"for > {self.config.global_.idle_alert_hours}h — verify smb_subpath/share",
-                                file=sys.stderr,
-                            )
-                elif not all_idle:
-                    self._idle_since[tkey] = None
+                if ran_any:
+                    if not had_lockout and not self.shutdown_event.is_set():
+                        self._verified_creds.add(target.credential_key)
 
+                    now_ts = time.time()
+                    if missing_is_idle and all_idle and not had_lockout:
+                        if self._idle_since.get(tkey) is None:
+                            self._idle_since[tkey] = now_ts
+                        idle_start = self._idle_since[tkey]
+                        assert idle_start is not None
+                        idle_threshold = self.config.global_.idle_alert_hours * 3600
+                        if (now_ts - idle_start) >= idle_threshold:
+                            last_alert = self._last_idle_alert.get(tkey, 0.0)
+                            if (now_ts - last_alert) >= 6 * 3600:
+                                self._last_idle_alert[tkey] = now_ts
+                                print(
+                                    f"WARNING: target '{target.plant_name}/{target.bay_name}/{target.side}/{target.name}' has been continuously idle "
+                                    f"for > {self.config.global_.idle_alert_hours}h — verify smb_subpath/share",
+                                    file=sys.stderr,
+                                )
+                    elif not all_idle:
+                        self._idle_since[tkey] = None
+
+                # Keep outside `if ran_any:` so --once finishes cleanly even if all subpaths skipped.
                 self._completed_once.add(tkey)
         finally:
             with self._state_lock:

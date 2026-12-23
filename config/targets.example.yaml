@@ -77,7 +77,22 @@ targets:
     smb_subpath: "data"
     date_format: "%y/%m"            # Resolves data/YY/MM in TIMEZONE
     rollover_window_min: 90         # Sweeps previous month for 90 min on day 1 (0 = disabled)
-    max_depth: 2                    # Copies data/YY/MM/<board_folder>/*.jpg
+    max_depth: 2                    # Copies data/YY/MM/<board_folder>/*.jpg (must stay 2 or null when subfolder_* is set)
+    # Depth-1 folder pruning (uses max_depth: 2 so rclone skips non-matching folders at depth 1
+    # and descends to depth 2 only inside matching folders). Always ends with `- /*/`.
+    #   Folder example                         subfolder_prefixes         subfolder_date_format   Generated rclone rule
+    #   machineA0id1[@$@]2026-12-22-12-08-05   ["machineA0id1[@$@]"]      "%Y-%m-%d-%H-%M-"       + /machineA0id1\[@$@\]2026-12-22-12-08-*/
+    #   board1234-2026-12-22-12-08-05          [] (unset => leading *)    "-%Y-%m-%d-%H-%M-"      + /*-2026-12-22-12-08-*/
+    #   board1234-12-08-05 (time only)         [] (unset => leading *)    "-%H-%M-"               + /*-12-08-*/
+    #   12-08-05 (time only, no prefix)        [] (unset => leading *)    "%H-%M-"                + /*12-08-*/
+    # Notes:
+    #   - When subfolder_prefixes is empty, include a delimiter (e.g. "-%H-%M-" not "%H-%M")
+    #     so + /*12-08*/ does not match unrelated IDs/dates like PCB12-089 or 2026-12-08.
+    #   - Time-only formats handle midnight rollover when parent date_format is set; if parent
+    #     date_format is null, prior days' folders at the same HH:MM may be opened, though
+    #     --max-age still skips their files.
+    subfolder_prefixes: []          # Empty => matches anywhere in folder name (+ /*<stem>*/); non-empty => anchored & escaped
+    subfolder_date_format: null     # Optional strftime pattern appended to prefix (or after * when prefix is empty)
     file_extensions:
       - "jpg"
       - "pgm"

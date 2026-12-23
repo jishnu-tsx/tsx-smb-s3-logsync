@@ -43,6 +43,47 @@ _DURATION_RE = re.compile(r"^(?P<num>\d+)(?P<unit>[smhd])$")
 _BWLIMIT_RE = re.compile(r"^(?P<num>\d+(?:\.\d+)?)(?P<unit>[KMGkmg]?)$")
 _TARGET_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _EXT_RE = re.compile(r"^[a-z0-9]{1,16}$")
+STRFTIME_DIRECTIVE_RE = re.compile(r"%%|(%[-#_0^]?[A-Za-z])")
+_FORBIDDEN_SUBFOLDER_DIRECTIVES = frozenset({"s", "T", "r", "X", "c"})
+_COARSE_SUBFOLDER_DIRECTIVES = frozenset(
+    {"Y", "y", "m", "b", "B", "d", "j", "F", "H", "I", "M", "R"}
+)
+
+
+def validate_subfolder_date_format(fmt: str) -> str:
+    """Validate subfolder_date_format for padded minute-or-coarser rclone pruning."""
+    cleaned = fmt.strip()
+    if not cleaned or "/" in cleaned or "\\" in cleaned:
+        raise ValueError(
+            "subfolder_date_format must be non-empty and cannot contain path separators"
+        )
+
+    directives = [m.group(1) for m in STRFTIME_DIRECTIVE_RE.finditer(cleaned) if m.group(1)]
+    if not directives:
+        raise ValueError(
+            "subfolder_date_format must contain at least one strftime directive"
+        )
+
+    letters = {d[-1] for d in directives}
+    bad = sorted(letters & _FORBIDDEN_SUBFOLDER_DIRECTIVES)
+    if bad:
+        raise ValueError(
+            f"Unsupported directive(s) in subfolder_date_format: {', '.join('%' + b for b in bad)} "
+            "(use explicit directives like %Y-%m-%d-%H-%M-%S)"
+        )
+    if not (letters & _COARSE_SUBFOLDER_DIRECTIVES):
+        raise ValueError(
+            "subfolder_date_format must include at least one minute-or-coarser directive "
+            "(%M, %H, %d, etc.)"
+        )
+
+    try:
+        datetime(2026, 1, 2, 3, 4, 5).strftime(cleaned)
+    except Exception as exc:
+        raise ValueError(
+            f"Invalid subfolder_date_format '{fmt}': {exc}"
+        ) from exc
+    return cleaned
 
 _DURATION_MULTIPLIERS = {
     "s": 1,
@@ -281,6 +322,8 @@ class TargetConfig(BaseModel):
     date_format: str | None = None
     rollover_window_min: int = Field(default=0, ge=0, le=720)
     max_depth: int | None = Field(default=None, ge=1, le=16)
+    subfolder_prefixes: list[str] = Field(default_factory=list)
+    subfolder_date_format: str | None = None
     file_extensions: list[str]
     exclude_patterns: list[str] = Field(default_factory=list)
     polling_interval_sec: int = Field(..., ge=15, le=86400)
@@ -399,6 +442,41 @@ class TargetConfig(BaseModel):
             raise ValueError(f"Invalid date_format '{v}': {exc}") from exc
         return norm
 
+    @field_validator("subfolder_prefixes")
+    @classmethod
+    def _validate_subfolder_prefixes(cls, v: list[str]) -> list[str]:
+        result: list[str] = []
+        seen: set[str] = set()
+        for raw in v:
+            if not isinstance(raw, str):
+                raise ValueError("Each subfolder_prefix must be a string")
+            cleaned = raw.strip()
+            if not cleaned:
+                raise ValueError("subfolder_prefixes entries must not be empty")
+            if "/" in cleaned or "\\" in cleaned:
+                raise ValueError(
+                    f"subfolder_prefix '{raw}' must not contain '/' or '\\'"
+                )
+            if cleaned in (".", ".."):
+                raise ValueError(f"subfolder_prefix '{raw}' must not be '.' or '..'")
+            if any(ord(c) < 32 for c in cleaned):
+                raise ValueError(
+                    f"subfolder_prefix '{raw}' must not contain control characters"
+                )
+            if cleaned not in seen:
+                seen.add(cleaned)
+                result.append(cleaned)
+        return result
+
+    @field_validator("subfolder_date_format", mode="before")
+    @classmethod
+    def _validate_subfolder_date_format(cls, v: Any) -> str | None:
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            raise ValueError("subfolder_date_format must be a string or null")
+        return validate_subfolder_date_format(v)
+
     @field_validator("file_extensions")
     @classmethod
     def _validate_extensions(cls, v: list[str]) -> list[str]:
@@ -468,6 +546,18 @@ class TargetConfig(BaseModel):
         if self.daily_append and self.min_age is not None:
             raise ValueError("daily_append targets must set min_age: null")
 
+        if self.daily_append and (self.subfolder_prefixes or self.subfolder_date_format):
+            raise ValueError(
+                f"Target '{self.name}' cannot combine daily_append: true with "
+                "subfolder_prefixes or subfolder_date_format"
+            )
+
+        if self.min_age is not None and self.max_age is not None:
+            if duration_to_seconds(self.min_age) >= duration_to_seconds(self.max_age):
+                raise ValueError(
+                    f"Target '{self.name}' min_age ({self.min_age}) must be < max_age ({self.max_age})"
+                )
+
         if self.date_format is not None and self.rollover_window_min > 0:
             min_required_sec = (
                 self.polling_interval_sec
@@ -481,6 +571,13 @@ class TargetConfig(BaseModel):
                     f"({self.rollover_window_min * 60}s) is smaller than polling+min_age+timeout "
                     f"({min_required_sec}s); minimum safe rollover_window_min is {min_safe_min}"
                 )
+
+        if (self.subfolder_prefixes or self.subfolder_date_format) and self.max_depth == 1:
+            raise ValueError(
+                f"Target '{self.name}' cannot use max_depth: 1 when "
+                "subfolder_prefixes or subfolder_date_format is set; "
+                "use max_depth: 2 (or null) so rclone can descend into matching depth-1 folders"
+            )
 
         if self.timeout_sec <= self.contimeout_sec:
             raise ValueError(
@@ -579,6 +676,14 @@ class AppConfig(BaseModel):
 
         if not any(t.enabled for t in self.targets):
             raise ValueError("At least one target must be enabled")
+
+        for target in self.targets:
+            if target.min_age is not None:
+                eff_max = target.effective_max_age(self.global_)
+                if duration_to_seconds(target.min_age) >= duration_to_seconds(eff_max):
+                    raise ValueError(
+                        f"Target '{target.name}' min_age ({target.min_age}) must be < effective max_age ({eff_max})"
+                    )
         return self
 
 

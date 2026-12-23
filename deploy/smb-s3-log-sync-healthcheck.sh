@@ -269,11 +269,17 @@ log_msg ERROR "Threshold reached (${fails}/${MAX_FAILS}: ${reason_str}). Trigger
 
 if kill_out=$(run_systemctl kill --kill-who=all -s SIGKILL "$SERVICE_NAME" 2>&1); then
     log_msg INFO "Sent SIGKILL to '${SERVICE_NAME}' cgroup; systemd will restart it via Restart=on-failure."
-elif ! kill -0 "$main_pid" 2>/dev/null || [[ "$(run_systemctl show -p MainPID --value "$SERVICE_NAME" 2>/dev/null || true)" != "$main_pid" ]]; then
-    # systemd may return ESRCH ("Failed to send signal SIGKILL to auxiliary processes") if MainPID/children exited mid-kill
-    log_msg INFO "Sent SIGKILL to '${SERVICE_NAME}' (PID ${main_pid} terminated; systemd reported: ${kill_out})."
-elif kill_main_out=$(run_systemctl kill --kill-who=main -s SIGKILL "$SERVICE_NAME" 2>&1); then
-    log_msg INFO "Sent SIGKILL to '${SERVICE_NAME}' main PID ${main_pid} via fallback (all-kill error: ${kill_out})."
 else
-    log_msg CRITICAL "Failed to execute 'systemctl kill -s SIGKILL ${SERVICE_NAME}': all='${kill_out}' main='${kill_main_out}'."
+    # Give systemd/kernel a moment to reap MainPID; systemd can kill MainPID and still
+    # return EINVAL/ESRCH ("Failed to send signal SIGKILL to auxiliary processes") during cgroup teardown.
+    sleep 1
+    post_pid=$(run_systemctl show -p MainPID --value "$SERVICE_NAME" 2>/dev/null || true)
+    post_state=$(run_systemctl is-active "$SERVICE_NAME" 2>/dev/null || true)
+    if ! kill -0 "$main_pid" 2>/dev/null || [[ "$post_pid" != "$main_pid" ]] || [[ "$post_state" != "active" ]]; then
+        log_msg INFO "Sent SIGKILL to '${SERVICE_NAME}' (PID ${main_pid} terminated; systemd note: ${kill_out})."
+    elif kill_main_out=$(run_systemctl kill --kill-who=main -s SIGKILL "$SERVICE_NAME" 2>&1); then
+        log_msg INFO "Sent SIGKILL to '${SERVICE_NAME}' main PID ${main_pid} via fallback (all-kill note: ${kill_out})."
+    else
+        log_msg CRITICAL "Failed to execute 'systemctl kill -s SIGKILL ${SERVICE_NAME}': all='${kill_out}' main='${kill_main_out}'."
+    fi
 fi

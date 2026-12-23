@@ -8,6 +8,7 @@ import pytest
 from pydantic import ValidationError
 
 from log_sync.config import (
+    STRFTIME_DIRECTIVE_RE,
     AppConfig,
     S3Config,
     TargetConfig,
@@ -391,3 +392,106 @@ def test_plant_bay_and_side_mandatory_validation() -> None:
 
     t_bot = TargetConfig.model_validate(make_target_dict(side="BOT"))
     assert t_bot.side == "BOT"
+
+
+def test_subfolder_pruning_rejects_max_depth_1_and_validates_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rejects max_depth: 1 whenever subfolder_prefixes or subfolder_date_format is set."""
+    # subfolder_prefixes with max_depth=1 must fail
+    with pytest.raises(ValidationError, match="max_depth: 1"):
+        TargetConfig.model_validate(
+            make_target_dict(
+                max_depth=1,
+                subfolder_prefixes=["machineA0id1[@$@]"],
+            )
+        )
+
+    # subfolder_date_format with max_depth=1 must fail
+    with pytest.raises(ValidationError, match="max_depth: 1"):
+        TargetConfig.model_validate(
+            make_target_dict(
+                max_depth=1,
+                subfolder_date_format="%Y-%m-%d-%H-%M",
+            )
+        )
+
+    # Both with max_depth=1 must fail
+    with pytest.raises(ValidationError, match="max_depth: 1"):
+        TargetConfig.model_validate(
+            make_target_dict(
+                max_depth=1,
+                subfolder_prefixes=["machineA0id1[@$@]"],
+                subfolder_date_format="%Y-%m-%d-%H-%M",
+            )
+        )
+
+    # Invalid prefix / date_format values must fail
+    for bad_prefix in ("", "   ", "a/b", r"a\b", ".", ".."):
+        with pytest.raises(ValidationError):
+            TargetConfig.model_validate(
+                make_target_dict(max_depth=2, subfolder_prefixes=[bad_prefix])
+            )
+    for bad_fmt in ("", "   ", "%Y/%m/%d", r"%Y\%m\%d", "literal-only", "%S", "%T", "%r", "%X", "%c", "%s"):
+        with pytest.raises(ValidationError):
+            TargetConfig.model_validate(
+                make_target_dict(max_depth=2, subfolder_date_format=bad_fmt)
+            )
+
+    for good_fmt in ("%Y-%m-%d-%H-%M-%S", "%H-%M-%S.%f_%Y-%m-%d", "%Y-%m-%d-%H-%M-%-S"):
+        t_good = TargetConfig.model_validate(
+            make_target_dict(max_depth=2, subfolder_date_format=good_fmt)
+        )
+        assert t_good.subfolder_date_format == good_fmt
+
+    # max_depth=2 and max_depth=None are accepted and prefixes deduplicated
+    t_depth2 = TargetConfig.model_validate(
+        make_target_dict(
+            max_depth=2,
+            subfolder_prefixes=["machineA0id1[@$@]", " machineA0id1[@$@] ", "lineB[@$@]"],
+            subfolder_date_format="%Y-%m-%d-%H-%M",
+        )
+    )
+    assert t_depth2.max_depth == 2
+    assert t_depth2.subfolder_prefixes == ["machineA0id1[@$@]", "lineB[@$@]"]
+    assert t_depth2.subfolder_date_format == "%Y-%m-%d-%H-%M"
+
+    t_unlimited = TargetConfig.model_validate(
+        make_target_dict(
+            max_depth=None,
+            subfolder_prefixes=["machineA0id1[@$@]"],
+        )
+    )
+    assert t_unlimited.max_depth is None
+
+    # daily_append=True combined with subfolder_* must fail
+    with pytest.raises(ValidationError, match="daily_append"):
+        TargetConfig.model_validate(
+            make_target_dict(
+                daily_append=True,
+                min_age=None,
+                max_depth=2,
+                subfolder_prefixes=["machineA0id1[@$@]"],
+            )
+        )
+    with pytest.raises(ValidationError, match="daily_append"):
+        TargetConfig.model_validate(
+            make_target_dict(
+                daily_append=True,
+                min_age=None,
+                max_depth=2,
+                subfolder_date_format="%Y-%m-%d-%H-%M",
+            )
+        )
+
+    # min_age >= max_age must fail on TargetConfig and against GlobalConfig.max_age
+    with pytest.raises(ValidationError, match="min_age"):
+        TargetConfig.model_validate(make_target_dict(min_age="5m", max_age="5m"))
+    with pytest.raises(ValidationError, match="min_age"):
+        TargetConfig.model_validate(make_target_dict(min_age="10m", max_age="5m"))
+    monkeypatch.setenv("SYNC_MAX_AGE", "1m")
+    with pytest.raises(ValidationError, match="min_age"):
+        AppConfig.model_validate(
+            {"targets": [make_target_dict(min_age="90s", max_age=None)]}
+        )
+    assert STRFTIME_DIRECTIVE_RE.pattern
