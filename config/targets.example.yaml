@@ -1,3 +1,389 @@
+# =============================================================================
+# COMPLETE GUIDE: date_format, subfolder_prefixes, and subfolder_date_format
+# =============================================================================
+#
+# This guide explains how to configure date and time folder matching for ANY
+# factory/machine folder layout. No prior programming or regex knowledge needed.
+#
+# -----------------------------------------------------------------------------
+# 1. THE BIG PICTURE: WHICH FIELD MATCHES WHICH PART OF THE PATH?
+# -----------------------------------------------------------------------------
+#
+# Every SMB folder path looks like this:
+#
+#   \\<ip>\<smb_share>\<smb_subpath>\<date_format>\<subfolder>\<filename.ext>
+#          \_________/ \___________/ \___________/ \_________/ \____________/
+#           Fixed       Fixed         ONE folder    MANY        Matched by
+#           share       base path     per day/      folders     file_extensions
+#           name        (optional)    month/hour    per board   (+ min/max age)
+#                                     (optional)    (optional)
+#
+#   - date_format:
+#       Matches the FIXED-CADENCE parent folder for "right now" (one folder per
+#       hour, day, month, or year — e.g., 2026-12-24 or 2026/12/24).
+#       Use this when all new files sit inside today's (or this month's/hour's)
+#       folder. Set to `null` if there is no dated parent folder.
+#
+#   - subfolder_prefixes & subfolder_date_format:
+#       Filter (prune) the MANY child folders sitting directly INSIDE that
+#       parent folder (depth 1) so rclone SKIPS old/unrelated board folders
+#       instead of opening thousands of them on the live machine PC.
+#       Use these when a folder holds hundreds or thousands of per-board/
+#       per-run subfolders (e.g., AOI01_2026-12-24-09-05-12/, board99-09-05-12/).
+#       Leave as `[]` and `null` when you only have a flat folder or a small
+#       number of subfolders (lets rclone use its fast listing mode instead).
+#
+#   Rule of thumb (decision matrix):
+#     Layout on the machine                        date_format      subfolder_prefixes   subfolder_date_format   max_depth
+#     -------------------------------------------  ---------------  -------------------  ----------------------  ---------
+#     output\file.xml (never changes)              null             []                   null                    1
+#     output\2026-12-24\file.xml                   "%Y-%m-%d"       []                   null                    1
+#     data\2026\12\24\board123\img.jpg (few)       "%Y/%m/%d"       []                   null                    2
+#     data\2026-12-24\AOI01_2026-12-24-09-05\*.jpg "%Y-%m-%d"       ["AOI01_"]           "%Y-%m-%d-%H-%M-%S"     2
+#     data\2026-12-24\board42-09-05-12\*.xml       "%Y-%m-%d"       []                   "-%H-%M-%S"             2
+#     data\2026-12-24\AOI01_board42\*.xml          "%Y-%m-%d"       ["AOI01_"]           null                    2
+#     data\AOI01_2026-12-24-09-05-12\*.jpg         null             ["AOI01_"]           "%Y-%m-%d-%H-%M-%S"     2
+#
+# -----------------------------------------------------------------------------
+# 2. YAML QUOTING RULE (READ THIS FIRST — MOST COMMON SYNTAX ERROR!)
+# -----------------------------------------------------------------------------
+#
+#   ALWAYS wrap any value that contains `%` in double quotes: "..."
+#
+#     WRONG:  date_format: %Y-%m-%d      # YAML fails! `%` starts a YAML directive
+#     RIGHT:  date_format: "%Y-%m-%d"
+#
+#   To match a literal percent character `%` inside a folder name, double it:
+#     "%%" -> matches literal "%"
+#
+#   Windows backslashes `\` in YAML double quotes must be doubled (`"\\"`),
+#   so ALWAYS prefer forward slashes `/` even for Windows SMB shares:
+#     RIGHT:  date_format: "%Y/%m/%d"    # Works for Windows \2026\12\24\ too
+#     (Even if you write "%Y\\%m\\%d", the service auto-converts `\` to `/`.)
+#
+#   Quote `subfolder_prefixes` entries too (especially if they contain special
+#   characters like `@`, `$`, `[`, `]`, `:`, `#`, `*`, `?`, `{`, `}`, or spaces).
+#
+# -----------------------------------------------------------------------------
+# 3. COMPLETE DATE/TIME CODE (STRFTIME) CHEAT SHEET
+# -----------------------------------------------------------------------------
+#
+#   Example timestamp used below: Thursday, December 24, 2026 at 09:05:07 AM
+#   (All times are rendered in your `TIMEZONE` env var, default "Asia/Kolkata".)
+#
+#   CODE   MEANING                                       EXAMPLE OUTPUT   NOTES
+#   -----  --------------------------------------------  ---------------  -----------------------------------------
+#   %Y     4-digit year                                  2026
+#   %y     2-digit year (00-99)                          26
+#   %m     2-digit month (01-12, zero-padded)            12
+#   %-m    Month WITHOUT leading zero (1-12)             12 (May -> 5)    Linux/glibc only (standard in collector)
+#   %b     Short month name (3 letters)                  Dec              Jan, Feb, ..., Dec
+#   %B     Full month name                               December         January, ..., December
+#   %d     2-digit day of month (01-31, zero-padded)     24
+#   %-d    Day WITHOUT leading zero (1-31)               24 (5th -> 5)    Linux/glibc only
+#   %j     3-digit day of year / Julian (001-366)        358
+#   %F     Shorthand for %Y-%m-%d                        2026-12-24
+#   %a     Short weekday name                            Thu              Mon..Sun
+#   %A     Full weekday name                             Thursday
+#   %G     ISO 8601 week-based 4-digit year              2026             Use with %V around Jan 1 / Dec 31
+#   %V     ISO week number (01-53)                       52
+#   %W     Week number, Monday-first (00-53)             51
+#   %U     Week number, Sunday-first (00-53)             51
+#   %H     Hour, 24-hour clock (00-23, zero-padded)      09 (9 PM -> 21)
+#   %-H    Hour, 24-hour WITHOUT leading zero (0-23)     9                Linux/glibc only
+#   %I     Hour, 12-hour clock (01-12, zero-padded)      09 (9 PM -> 09)  ALWAYS pair with %p if folder has AM/PM!
+#   %-I    Hour, 12-hour WITHOUT leading zero (1-12)     9                Linux/glibc only
+#   %p     AM or PM                                      AM               Pair with %I (not %H)
+#   %M     Minute (00-59, zero-padded)                   05
+#   %-M    Minute WITHOUT leading zero (0-59)            5                Linux/glibc only
+#   %R     Shorthand for %H:%M                           09:05            Rare (Windows forbids `:` in folder names)
+#   %S     Second (00-59, zero-padded)                   07               In subfolder_date_format -> [0-9][0-9]
+#   %0S    Second (zero-padded alias)                    07               In subfolder_date_format -> [0-9][0-9]
+#   %^S    Second (uppercase alias)                      07               In subfolder_date_format -> [0-9][0-9]
+#   %-S    Second WITHOUT leading zero (0-59)            7                In subfolder_date_format -> *
+#   %#S    Second (Windows-style unpadded alias)         7                In subfolder_date_format -> *
+#   %_S    Second (space-padded alias)                   " 7"             In subfolder_date_format -> *
+#   %f     Microseconds / fractional seconds             000000           In subfolder_date_format -> *
+#   %z     UTC offset                                    +0530            Avoid unless folder literally includes it
+#   %%     Literal percent sign                          %
+#
+#   FORBIDDEN in subfolder_date_format (config validator rejects these):
+#     %s (unix epoch), %T (%H:%M:%S), %r (12-hr clock), %X (locale time),
+#     %c (locale date+time). Use explicit codes like "%Y-%m-%d-%H-%M-%S" instead.
+#
+#   NOTE on letter case:
+#     - On Windows SMB shares, folder names are case-insensitive.
+#     - In subfolder_date_format, rclone runs with --ignore-case, so "Dec", "DEC",
+#       "dec", "AM", and "am" all match.
+#     - In date_format, the rendered text becomes part of the S3 destination key
+#       (e.g., "%Y/%b/%d" writes ".../2026/Dec/24/...").
+#
+# -----------------------------------------------------------------------------
+# 4. date_format — EVERY POSSIBLE SCENARIO & EXAMPLE
+# -----------------------------------------------------------------------------
+#
+#   What it does:
+#     Resolves to ONE exact relative folder path appended to smb_share/smb_subpath
+#     AND appended to the S3 destination key.
+#
+#     Source: src:<smb_share>/<smb_subpath>/<resolved date_format>
+#     Dest:   dst:<bucket>/<prefix>/<plant>/<bay>/<side>/<name>/<smb_share>/<smb_subpath>/<resolved date_format>
+#
+#   All scenarios (assuming current time 2026-12-24 09:05:07 in TIMEZONE):
+#
+#     Scenario                          Folder on SMB share           date_format
+#     --------------------------------  ----------------------------  -------------------------
+#     Static folder (no date folder)    reports\output\               null
+#     ISO date                          2026-12-24                    "%Y-%m-%d"
+#     Compact date (no separators)      20261224                      "%Y%m%d"
+#     Underscore date                   2026_12_24                    "%Y_%m_%d"
+#     Dot-separated date                2026.12.24                    "%Y.%m.%d"
+#     Day-Month-Year (EU/India)         24-12-2026                    "%d-%m-%Y"
+#     Day-Year(2d)-Month (custom!)      24-26-12                      "%d-%y-%m"
+#     Month-Day-Year (US)               12-24-2026                    "%m-%d-%Y"
+#     Short year date                   26-12-24                      "%y-%m-%d"
+#     Compact short year                261224                        "%y%m%d"
+#     Month name in date                24Dec2026                     "%d%b%Y"
+#     Full month name                   2026-December-24              "%Y-%B-%d"
+#     Nested Year / Month / Day         2026\12\24                    "%Y/%m/%d"
+#     Nested 2-digit Year / Month / Day 26\12\24                      "%y/%m/%d"
+#     Nested Year / Month only          2026\12                       "%Y/%m"
+#     Nested 2-digit Year / Month       26\12                         "%y/%m"
+#     Nested Year / MonthName / Day     2026\Dec\24                   "%Y/%b/%d"
+#     Nested Year / Month-Day           2026\12-24                    "%Y/%m-%d"
+#     Nested Year / full date           2026\2026-12-24               "%Y/%Y-%m-%d"
+#     Unpadded month/day (no zeros)     2026\1\5  (Jan 5)             "%Y/%-m/%-d"
+#     Unpadded with dashes              2026-1-5  (Jan 5)             "%Y-%-m-%-d"
+#     Literal words around date         day_20261224                  "day_%Y%m%d"
+#     Literal words in nested folders   Year2026\Month12\Day24        "Year%Y/Month%m/Day%d"
+#     Fixed prefix before date          logs\2026-12-24               "%Y-%m-%d" (put "logs" in smb_subpath!)
+#     Hourly nested folder              2026-12-24\09                 "%Y-%m-%d/%H"
+#     Hourly flat folder                2026-12-24_09                 "%Y-%m-%d_%H"
+#     Deep hourly nested folder         2026\12\24\09                 "%Y/%m/%d/%H"
+#     Julian day-of-year folder         2026\358                      "%Y/%j"
+#     ISO week folder                   2026\W52                      "%G/W%V"
+#     Month-only flat folder            2026-12                       "%Y-%m"
+#     Month-only with name              2026_Dec                      "%Y_%b"
+#     Year-only folder                  2026                          "%Y"
+#
+#   Validation & normalization rules for date_format:
+#     - Must be `null` or a non-empty string (`""` and `"/"` are rejected).
+#     - Backslashes `\` become `/`; leading/trailing `/` are stripped; `//` -> `/`.
+#     - `.` and `..` path segments are forbidden (path traversal protection).
+#     - Must be valid for Python `strftime()`.
+#
+#   DO NOT put in date_format:
+#     - Per-board IDs or timestamps changing every minute/second (e.g.
+#       "%Y-%m-%d-%H-%M-%S"). `date_format` resolves to ONE exact folder path
+#       per poll! Use `subfolder_prefixes` + `subfolder_date_format` for those.
+#
+#   How `rollover_window_min` works with `date_format`:
+#     - When `date_format` is `null`, `rollover_window_min` is ignored.
+#     - When `rollover_window_min: 0`, only the current folder is scanned.
+#       (Risk: files written right before midnight / month-end / hour-end may be
+#       missed if the poll happens right after the clock rolls over!)
+#     - When `rollover_window_min > 0` (range 1..720 minutes, i.e., up to 12 hours),
+#       the service resolves TWO timestamps: `now - rollover_window_min` AND `now`.
+#       * During normal times of day, both map to the same folder -> runs ONCE.
+#       * Right after a boundary (midnight for %d, day 1 for %m, Jan 1 for %Y,
+#         top of the hour for %H), it runs the PREVIOUS folder first, then CURRENT.
+#     - Mandatory safety formula enforced by validator:
+#         rollover_window_min * 60 >= polling_interval_sec + min_age_sec + timeout_sec
+#       Example: polling=300s, min_age="90s", timeout=180s -> need >= 570s -> >= 10 min.
+#       (Common values: 30-60 min for daily folders, 60-90 min for monthly folders.)
+#     - If yesterday's folder doesn't exist yet on a new machine, exit code 3 is
+#       safely treated as `idle` (not an error).
+#
+# -----------------------------------------------------------------------------
+# 5. subfolder_prefixes & subfolder_date_format — COMPLETE GUIDE
+# -----------------------------------------------------------------------------
+#
+#   What they do:
+#     They generate depth-1 rclone `--filter` rules inside the resolved base
+#     folder (either `smb_share/smb_subpath` or `.../<date_format>`):
+#
+#       + /<prefix><stem>*/                <- enter matching depth-1 folder
+#       + /<prefix><stem>*/<ext_glob>      <- copy matching file extensions inside it
+#       ... (repeated for every prefix and every active time bucket) ...
+#       - /*/                              <- SKIP every other depth-1 folder!
+#       - *                                <- skip everything else (including stray files at depth 1)
+#
+#     Because `- /*/` is emitted, rclone NEVER even lists the thousands of
+#     non-matching folders on the Windows machine PC.
+#
+#   How the two fields combine (NO automatic separator is inserted!):
+#     - Both unset (`[]` and `null`):
+#         Pruning is OFF. Normal mode runs (with `--fast-list` when max_depth != 1).
+#     - Prefix only (`["AOI01_"]` and `null`):
+#         Matches ANY subfolder starting with `AOI01_`, regardless of date/time.
+#         Generated rule: `+ /AOI01_*/`
+#         (Files inside are still filtered by `--max-age` and `--min-age`.)
+#     - Date only (`[]` and `"-%H-%M-"`):
+#         Empty prefix becomes a leading `*`, matching ANYWHERE in the folder name.
+#         Generated rule: `+ /*-09-05-*/`
+#         WARNING: ALWAYS include a delimiter (`-`, `_`, `.`, space) so `12-08`
+#         does NOT falsely match IDs like `PCB12-089` or dates like `2026-12-08`!
+#     - Both set (`["AOI01_"]` and `"%Y-%m-%d-%H-%M-%S"`):
+#         Concatenated DIRECTLY: prefix + rendered timestamp + `*`.
+#         Generated rule: `+ /AOI01_2026-12-24-09-05-[0-9][0-9]*/`
+#         IMPORTANT: Put the separator (`_`, `-`, etc.) on EITHER the end of each
+#         prefix (`"AOI01_"`) OR the start of `subfolder_date_format`
+#         (`"_%Y-%m-%d-%H-%M-%S"`) — NOT missing from both, NOT duplicated in both!
+#
+#   ALL subfolder scenarios & exact configs (assuming now = 2026-12-24 09:05:07):
+#
+#     Scenario                          Actual subfolder name                  subfolder_prefixes    subfolder_date_format    Generated rule (example)
+#     --------------------------------  -------------------------------------  --------------------  -----------------------  ------------------------------------------------
+#     A. Prefix + full timestamp        AOI01_2026-12-24-09-05-12              ["AOI01_"]            "%Y-%m-%d-%H-%M-%S"      + /AOI01_2026-12-24-09-05-[0-9][0-9]*/
+#     B. Special chars in prefix        machineA0id1[@$@]2026-12-24-09-05-12   ["machineA0id1[@$@]"] "%Y-%m-%d-%H-%M-%S"      + /machineA0id1\[@$@\]2026-12-24-09-05-[0-9][0-9]*/
+#     C. Multiple machine prefixes      Line1_20261224_090512, Line2_...       ["Line1_", "Line2_"]  "%Y%m%d_%H%M%S"          + /Line1_20261224_0905[0-9][0-9]*/ (+ Line2_)
+#     D. Prefix with NO timestamp       AOI01_SN998877, SKIP_SN112233          ["AOI01_"]            null                     + /AOI01_*/
+#     E. Separator on date format       AOI01-2026-12-24-09-05-12              ["AOI01"]             "-%Y-%m-%d-%H-%M-%S"     + /AOI01-2026-12-24-09-05-[0-9][0-9]*/
+#     F. No prefix + full timestamp     board1234-2026-12-24-09-05-12          []                    "-%Y-%m-%d-%H-%M-%S"     + /*-2026-12-24-09-05-[0-9][0-9]*/
+#     G. Compact timestamp + suffix     SN99_20261224090512_PASS               []                    "_%Y%m%d%H%M%S_"         + /*_202612240905[0-9][0-9]_*/
+#     H. Time-only with prefix/boardID  board1234-09-05-12                     []                    "-%H-%M-%S"              + /*-09-05-[0-9][0-9]*/
+#     I. Time-only, no seconds          board1234-09-05                        []                    "-%H-%M"                 + /*-09-05*/  (better: "-%H-%M-" if trailing `-` exists!)
+#     J. Pure time folder (no ID)       09-05-12                               []                    "%H-%M-%S"               + /*09-05-[0-9][0-9]*/
+#     K. Compact time (HHMMSS)          B1001_090512                           []                    "_%H%M%S"                + /*_0905[0-9][0-9]*/
+#     L. Hour-only subfolders           hour_09                                ["hour_"]             "%H"                     + /hour_09*/
+#     M. 12-hour clock with AM/PM       run_2026-12-24_09-05-12_AM             ["run_"]              "%Y-%m-%d_%I-%M-%S_%p"   + /run_2026-12-24_09-05-[0-9][0-9]_AM*/
+#     N. Subseconds / milliseconds      run_2026-12-24_09-05-12.482            ["run_"]              "%Y-%m-%d_%H-%M-%S.%f"   + /run_2026-12-24_09-05-[0-9][0-9].*/
+#     O. Unpadded numbers (no zeros)    2026-5-7_9-4-2  (May 7, 09:04:02)      []                    "%Y-%-m-%-d_%-H-%-M-%-S" + /*2026-5-7_9-4-*/
+#     P. Dots & spaces in folder name   2026-12-24 09.05.12 BoardA             []                    "%Y-%m-%d %H.%M.%S "     + /*2026-12-24 09.05.[0-9][0-9] */
+#     Q. Trailing status/tag after time log_2026-12-24_09-05-12_OK             ["log_"]              "%Y-%m-%d_%H-%M-%S_OK"   + /log_2026-12-24_09-05-[0-9][0-9]_OK*/
+#     R. Day-only child folders         batch_2026-12-24                       ["batch_"]            "%Y-%m-%d"               + /batch_2026-12-24*/  (with parent date_format: "%Y/%m" or null)
+#     S. Short year + month + time      SN1_261224_090512                      []                    "_%y%m%d_%H%M%S"         + /*_261224_0905[0-9][0-9]*/
+#     T. Month-name timestamp           24Dec2026_09-05-12                     []                    "%d%b%Y_%H-%M-%S"        + /*24Dec2026_09-05-[0-9][0-9]*/
+#     U. Prefix + spaces / parens       AOI (Top)_2026-12-24_09-05             ["AOI (Top)_"]        "%Y-%m-%d_%H-%M"         + /AOI (Top)_2026-12-24_09-05*/
+#     V. Text between prefix & date     M1_board_2026-12-24-09-05-12           ["M1_board_"]         "%Y-%m-%d-%H-%M-%S"      + /M1_board_2026-12-24-09-05-[0-9][0-9]*/
+#     W. Variable ID between prefix     M1_B99_2026-12-24-09-05-12             []                    "_%Y-%m-%d-%H-%M-%S"     + /*_2026-12-24-09-05-[0-9][0-9]*/
+#
+#   Look closely at Scenario W:
+#     If folders look like `M1_B99_2026-12-24-09-05-12` (where `B99` changes per
+#     board), DO NOT put `"M1_*_"` in `subfolder_prefixes`! Every `*`, `?`, `[`,
+#     `]`, `{`, `}`, `\` in `subfolder_prefixes` is ESCAPED to match LITERALLY.
+#     Use `subfolder_prefixes: []` + `subfolder_date_format: "_%Y-%m-%d-%H-%M-%S"`
+#     instead.
+#
+#   HOW SECONDS & TRAILING WILDCARDS WORK:
+#     - `%S`, `%0S`, `%^S` automatically become `[0-9][0-9]` (matches 00..59).
+#     - `%-S`, `%#S`, `%_S`, `%f` automatically become `*`.
+#     - A trailing `*` is ALWAYS appended after the rendered pattern, so extra
+#       characters at the end (serial numbers, milliseconds, `_PASS`, etc.) match.
+#     - Consecutive unescaped `*` are collapsed to a single `*` so they never turn
+#       into `**` (which would accidentally match across `/` subfolder boundaries).
+#
+#   HOW THE TIME WINDOW & STEPPING WORK:
+#     - Window scanned: [now - max_age - 2 min,  now - min_age + 2 min]
+#       (Computed in UTC, then converted to TIMEZONE — safe across DST changes!)
+#     - Step size is chosen automatically from the finest code in your format:
+#         * Has `%M` or `%R` -> steps by 1 MINUTE  (e.g. max_age "20m" -> ~25 buckets)
+#         * Else has `%H` or `%I` -> steps by 1 HOUR
+#         * Else (day/month/year only) -> steps by 1 DAY
+#     - If `date_format` is ALSO set:
+#         * Each candidate bucket is checked against the active `date_format`
+#           subpath. Midnight rollover works automatically (e.g., at 00:10 with
+#           max_age "20m", yesterday gets 23:48..23:59 and today gets 00:00..00:12;
+#           at 00:25, yesterday has 0 overlapping buckets and is skipped entirely).
+#     - If `date_format` is `null` AND you use a time-only format (like "-%H-%M-"):
+#         * Older days' folders that happen to share the same HH:MM MAY be opened
+#           by rclone, though `--max-age` still skips their old files. Prefer
+#           setting `date_format` or including the date in `subfolder_date_format`
+#           when possible!
+#
+#   THE 1,000-RULE SAFETY CAP (IMPORTANT FOR LARGE max_age / BACKFILLS!):
+#     Formula:  (number_of_prefixes) * (number_of_time_buckets) * 2  <=  1000
+#     (When `subfolder_prefixes` is empty `[]`, `number_of_prefixes` counts as 1.)
+#
+#     Examples:
+#       - 2 prefixes, 1-min step, max_age "20m":  2 * 25 * 2 = 100 rules  (OK!)
+#       - 1 prefix,   1-min step, max_age "6h":   1 * 365 * 2 = 730 rules (OK!)
+#       - 1 prefix,   1-min step, max_age "12h":  1 * 725 * 2 = 1450      (EXCEEDS 1000!)
+#       - 10 prefixes, 1-min step, max_age "30m": 10 * 35 * 2 = 700 rules (OK!)
+#       - 2 prefixes, 1-hr step,  max_age "7d":   2 * 170 * 2 = 680 rules (OK!)
+#
+#     What happens automatically when > 1000 rules (e.g., `--max-age-override 72h`):
+#       - If `subfolder_prefixes` is non-empty and `len(prefixes) * 2 <= 1000`:
+#           Drops the time stems and falls back to PREFIX-ONLY pruning.
+#       - Otherwise:
+#           Turns off depth-1 pruning and falls back to normal `--update --fast-list`
+#           so backfills never miss files.
+#
+#   ALL VALIDATION RULES & CAVEATS (WHAT GETS REJECTED OR SURPRISES PEOPLE):
+#     1. CANNOT combine `daily_append: true` with `subfolder_prefixes` or
+#        `subfolder_date_format`.
+#     2. CANNOT use `max_depth: 1` when either `subfolder_*` field is set.
+#        Use `max_depth: 2` (recommended) or `null`.
+#     3. NOTE on depth-3+ files: The generated rule `+ /<stem>/<ext_glob>` matches
+#        files directly INSIDE the depth-1 subfolder (depth 2: `<base>/<folder>/file.ext`).
+#        Files nested deeper inside `<base>/<folder>/<sub2>/file.ext` will NOT match
+#        that rule even if `max_depth: null`.
+#     4. Stray files sitting directly in `<base>/file.ext` (depth 1, NOT inside a
+#        subfolder) are NOT copied when pruning is active (blocked by trailing `- *`).
+#     5. `subfolder_prefixes` entries CANNOT be empty, `"."`, `".."`, or contain
+#        `/`, `\`, or control characters. Duplicates are silently deduplicated.
+#     6. `subfolder_date_format` CANNOT contain `/` or `\`, CANNOT use forbidden
+#        directives (`%s`, `%T`, `%r`, `%X`, `%c`), and MUST contain at least one
+#        minute-or-coarser directive (`%M`, `%R`, `%H`, `%I`, `%d`, `%j`, `%F`,
+#        `%m`, `%b`, `%B`, `%Y`, `%y`).
+#     7. `exclude_patterns` (like `"temp/"`, `"backup/"`) run BEFORE subfolder
+#        rules, so excluded folders stay excluded even if their name matches.
+#     8. Performance tradeoff: When pruning is active, rclone runs with
+#        `--no-traverse --update --use-server-modtime` (NO `--fast-list`), which
+#        issues one S3 HeadObject per matching candidate file instead of a bucket
+#        listing. Keep pruning OFF for small folders (tens of subfolders); turn it
+#        ON for high-density folders (hundreds/thousands of subfolders per day).
+#     9. `%I` without `%p` matches BOTH AM and PM (e.g., `09` matches 09:xx and 21:xx).
+#    10. Unpadded fields (`%-M`, `%-H`, `%-d`, `%-m`) without a separator between
+#        them can match ambiguously — always keep a delimiter between them.
+#    11. Watch `max_age` vs `polling_interval_sec`: Set `max_age` >= `polling_interval_sec`
+#        + worst-case runtime + buffer (e.g., 10m poll + 5m timeout -> `max_age: "20m"`).
+#
+# -----------------------------------------------------------------------------
+# 6. 4-STEP RECIPE: HOW TO WRITE CONFIG FOR ANY NEW MACHINE
+# -----------------------------------------------------------------------------
+#
+#   Step 1: Look at a real file's full path on the Windows share, e.g.:
+#           \\10.10.1.20\Logs\aoi\2026-12-24\AOI01[@$@]2026-12-24-09-05-42\img.jpg
+#   Step 2: Split it into:
+#           - smb_share:   "Logs"
+#           - smb_subpath: "aoi"
+#           - Fixed daily/monthly/hourly parent folder -> date_format: "%Y-%m-%d"
+#           - Per-board/per-run child folder           -> AOI01[@$@]2026-12-24-09-05-42
+#           - File extension                           -> file_extensions: ["jpg"]
+#   Step 3: If there are hundreds/thousands of child folders per day:
+#           - Set max_depth: 2 (and daily_append: false)
+#           - Fixed start text before the timestamp?   -> subfolder_prefixes: ["AOI01[@$@]"]
+#           - Varying start text before the timestamp? -> subfolder_prefixes: []
+#           - Timestamp part (include a leading delimiter if prefix is []!)
+#                                                      -> subfolder_date_format: "%Y-%m-%d-%H-%M-%S"
+#           - Check that prefix + format concatenated matches the real folder!
+#   Step 4: Test with --validate-only and --dry-run --once before going live:
+#           python -m log_sync.main --config config/targets.yaml --validate-only
+#           python -m log_sync.main --config config/targets.yaml --dry-run --once
+#
+# -----------------------------------------------------------------------------
+# 7. COMMON MISTAKES & FIXES
+# -----------------------------------------------------------------------------
+#
+#   Mistake                                  Why it fails / wrong result              Fix
+#   ---------------------------------------  ---------------------------------------  -----------------------------------------
+#   date_format: %Y-%m-%d (no quotes)        YAML parse error (`%` starts directive)  date_format: "%Y-%m-%d"
+#   date_format: "%Y-%m-%d-%H-%M-%S"         Looks for ONE exact second's folder!     Move time to subfolder_date_format
+#   subfolder_prefixes: ["AOI01"] +          Missing `_`! Looks for AOI012026-...     "AOI01_" OR "_%Y-%m-%d-%H-%M-%S"
+#     subfolder_date_format: "%Y-%m-%d-..."
+#   subfolder_prefixes: ["AOI_*_"]           `*` is escaped & matched literally!      Use subfolder_prefixes: [] + leading "_"
+#   subfolder_prefixes: [] +                 Matches PCB12-089 & 2026-12-08 too!      Add delimiters: "-%H-%M-"
+#     subfolder_date_format: "%H-%M"
+#   max_depth: 1 with subfolder_* set        Validator error (can't enter depth 2)    Set max_depth: 2 (or null)
+#   daily_append: true with subfolder_*      Validator error                          Set daily_append: false
+#   subfolder_date_format: "%Y/%m/%d"        Validator error (`/` forbidden here)     Put "%Y/%m/%d" in date_format instead
+#   subfolder_date_format: "%T" or "%s"      Validator error (forbidden directive)    Use "%H-%M-%S" explicitly
+#   subfolder_date_format: "%I-%M-%S"        Matches both AM and PM hours             Add %p if folder has AM/PM: "%I-%M-%S_%p"
+#   max_age: "24h" with 1-min step           >1000 rules -> falls back automatically  Shorten max_age (e.g. "20m") or omit %M
+#
+# =============================================================================
+
 targets:
   # Example 1: Flat log folder with per-board files (daily_append: false)
   - name: "spi_line1_01"
@@ -13,7 +399,7 @@ targets:
     password_obscured: "OBSCURED_RCLONE_PASSWORD_STRING" # Generate via `rclone obscure "<pw>"`
     smb_share: "LogsShare"
     smb_subpath: "reports/output"   # Relative path inside share; "" for share root
-    date_format: null               # null => static folder
+    date_format: null               # null => static folder (no dated subfolder). See guide section 4 above.
     rollover_window_min: 0          # Ignored when date_format is null
     max_depth: 1                    # 1 = flat folder only; 2 = one subfolder level; null = unlimited
     file_extensions:                # Exclusive allowlist (case-insensitive, no leading dot)
@@ -23,7 +409,7 @@ targets:
     polling_interval_sec: 300
     max_age: null                   # null => inherits SYNC_MAX_AGE env var
     min_age: "90s"                  # Stability delay for finished board logs
-    bwlimit: "4M"                   # Bytes/sec (4M = 4 MiB/s = 32 Mbps)
+    bwlimit: 32                     # Mbps (auto-converted to rclone MB/s: 32 Mbps -> 4M)
     transfers: 2
     checkers: 4                     # Keep 2-4 on live industrial PCs
     contimeout_sec: 15              #How long till rclone waits to establish a connetion
@@ -44,7 +430,7 @@ targets:
     password_obscured: "OBSCURED_RCLONE_PASSWORD_STRING"
     smb_share: "DailyLogs"
     smb_subpath: "output"
-    date_format: "%Y-%m-%d"         # Resolves output/YYYY-MM-DD in TIMEZONE
+    date_format: "%Y-%m-%d"         # Always quote! Resolves output/YYYY-MM-DD in TIMEZONE. See guide sections 2-4 above.
     rollover_window_min: 60         # Must satisfy rollover*60 >= polling + min_age + timeout (0 = disabled)
     max_depth: 1
     file_extensions:
@@ -54,7 +440,7 @@ targets:
     polling_interval_sec: 300
     max_age: null
     min_age: null                   # Mandatory null when daily_append: true
-    bwlimit: "4M"
+    bwlimit: 32
     transfers: 1
     checkers: 2
     contimeout_sec: 15
@@ -75,24 +461,13 @@ targets:
     password_obscured: "OBSCURED_RCLONE_PASSWORD_STRING"
     smb_share: "ArchiveShare"
     smb_subpath: "data"
-    date_format: "%y/%m"            # Resolves data/YY/MM in TIMEZONE
+    date_format: "%y/%m"            # Always quote! Resolves data/YY/MM in TIMEZONE. See guide sections 2-4 above.
     rollover_window_min: 90         # Sweeps previous month for 90 min on day 1 (0 = disabled)
     max_depth: 2                    # Copies data/YY/MM/<board_folder>/*.jpg (must stay 2 or null when subfolder_* is set)
-    # Depth-1 folder pruning (uses max_depth: 2 so rclone skips non-matching folders at depth 1
-    # and descends to depth 2 only inside matching folders). Always ends with `- /*/`.
-    #   Folder example                         subfolder_prefixes         subfolder_date_format   Generated rclone rule
-    #   machineA0id1[@$@]2026-12-22-12-08-05   ["machineA0id1[@$@]"]      "%Y-%m-%d-%H-%M-"       + /machineA0id1\[@$@\]2026-12-22-12-08-*/
-    #   board1234-2026-12-22-12-08-05          [] (unset => leading *)    "-%Y-%m-%d-%H-%M-"      + /*-2026-12-22-12-08-*/
-    #   board1234-12-08-05 (time only)         [] (unset => leading *)    "-%H-%M-"               + /*-12-08-*/
-    #   12-08-05 (time only, no prefix)        [] (unset => leading *)    "%H-%M-"                + /*12-08-*/
-    # Notes:
-    #   - When subfolder_prefixes is empty, include a delimiter (e.g. "-%H-%M-" not "%H-%M")
-    #     so + /*12-08*/ does not match unrelated IDs/dates like PCB12-089 or 2026-12-08.
-    #   - Time-only formats handle midnight rollover when parent date_format is set; if parent
-    #     date_format is null, prior days' folders at the same HH:MM may be opened, though
-    #     --max-age still skips their files.
-    subfolder_prefixes: []          # Empty => matches anywhere in folder name (+ /*<stem>*/); non-empty => anchored & escaped
-    subfolder_date_format: null     # Optional strftime pattern appended to prefix (or after * when prefix is empty)
+    # Depth-1 folder pruning (optional) — see guide section 5 at top of file for ALL scenarios,
+    # quoting rules, % codes, 1000-rule cap, delimiters, special chars, and troubleshooting.
+    subfolder_prefixes: []          # [] = match anywhere (+ /*<stem>*/); ["AOI01_"] = anchored & auto-escaped
+    subfolder_date_format: null     # Quote if set (e.g., "%Y-%m-%d-%H-%M-%S" or "-%H-%M-"); null = no time filter
     file_extensions:
       - "jpg"
       - "pgm"
@@ -102,7 +477,7 @@ targets:
     polling_interval_sec: 300
     max_age: null
     min_age: "10s"                  # Brief delay (or null) for atomic inspection images
-    bwlimit: "4M"
+    bwlimit: 32
     transfers: 2
     checkers: 4
     contimeout_sec: 15

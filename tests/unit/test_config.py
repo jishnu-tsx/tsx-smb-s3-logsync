@@ -44,7 +44,7 @@ targets:
     file_extensions: ["xml", "csv"]
     polling_interval_sec: 300
     min_age: "90s"
-    bwlimit: "4M"
+    bwlimit: 32
   - name: "pnp_line1_02"
     plant_name: "plant1"
     bay_name: "bay1"
@@ -62,7 +62,7 @@ targets:
     file_extensions: ["txt", "log"]
     polling_interval_sec: 300
     min_age: null
-    bwlimit: "4M"
+    bwlimit: 32
   - name: "aoi_line1_03"
     plant_name: "plant1"
     bay_name: "bay2"
@@ -81,7 +81,7 @@ targets:
     exclude_patterns: ["temp/", "backup/"]
     polling_interval_sec: 300
     min_age: "10s"
-    bwlimit: "4M"
+    bwlimit: 32
 """,
         encoding="utf-8",
     )
@@ -276,11 +276,36 @@ def test_daily_append_and_rollover_constraints() -> None:
     assert ok.rollover_window_min == 10
 
 
-@pytest.mark.parametrize("bad_bw", ["0", "0M", "-5M", "off", "", "10X"])
-def test_rejects_invalid_bwlimit(bad_bw: str) -> None:
-    """Rejects zero, negative, or malformed bwlimit values."""
+@pytest.mark.parametrize(
+    "bad_bw",
+    ["0", "0Mbps", "-5", "-5Mbps", "4M", "4K", "4G", "off", "", "10X", 0, -10, False, float("nan"), float("inf")],
+)
+def test_rejects_invalid_bwlimit(bad_bw: object) -> None:
+    """Rejects zero, negative, non-Mbps unit suffixes, booleans, or malformed bwlimit values."""
     with pytest.raises(ValidationError):
         TargetConfig.model_validate(make_target_dict(bwlimit=bad_bw))
+
+
+@pytest.mark.parametrize(
+    ("raw_bw", "expected_rclone"),
+    [
+        (32, "4M"),
+        (32.0, "4M"),
+        ("32", "4M"),
+        ("32Mbps", "4M"),
+        ("32 mbps", "4M"),
+        ("10mbit", "1.25M"),
+        (10, "1.25M"),
+        (8, "1M"),
+        (4, "0.5M"),
+        (1, "0.125M"),
+        (0.5, "0.0625M"),
+    ],
+)
+def test_bwlimit_converts_mbps_to_rclone_mbs(raw_bw: object, expected_rclone: str) -> None:
+    """Converts conventional Mbps config values into rclone --bwlimit MB/s ('<val>M')."""
+    t = TargetConfig.model_validate(make_target_dict(bwlimit=raw_bw))
+    assert t.bwlimit == expected_rclone
 
 
 @pytest.mark.parametrize("bad_dur", ["0h", "0s", "-1h", "abc", "10w", ""])
@@ -309,7 +334,7 @@ def test_rejects_bad_excludes_and_extensions_and_normalizes() -> None:
             min_age="0s",
             file_extensions=[".CSV", " xml ", "csv"],
             exclude_patterns=[r"temp\\", "old/**"],
-            bwlimit="8m",
+            bwlimit="64Mbps",
         )
     )
     assert t.min_age is None
@@ -495,3 +520,22 @@ def test_subfolder_pruning_rejects_max_depth_1_and_validates_fields(
             {"targets": [make_target_dict(min_age="90s", max_age=None)]}
         )
     assert STRFTIME_DIRECTIVE_RE.pattern
+
+
+def test_max_clock_ahead_sec_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """max_clock_ahead_sec defaults to 60, accepts 0, and rejects negative values."""
+    monkeypatch.delenv("MAX_CLOCK_AHEAD_SEC", raising=False)
+    cfg_default = AppConfig.model_validate({"targets": [make_target_dict()]})
+    assert cfg_default.global_.max_clock_ahead_sec == 60
+
+    monkeypatch.setenv("MAX_CLOCK_AHEAD_SEC", "0")
+    cfg_zero = AppConfig.model_validate({"targets": [make_target_dict()]})
+    assert cfg_zero.global_.max_clock_ahead_sec == 0
+
+    monkeypatch.setenv("MAX_CLOCK_AHEAD_SEC", "120")
+    cfg_custom = AppConfig.model_validate({"targets": [make_target_dict()]})
+    assert cfg_custom.global_.max_clock_ahead_sec == 120
+
+    monkeypatch.setenv("MAX_CLOCK_AHEAD_SEC", "-1")
+    with pytest.raises(ValidationError):
+        AppConfig.model_validate({"targets": [make_target_dict()]})

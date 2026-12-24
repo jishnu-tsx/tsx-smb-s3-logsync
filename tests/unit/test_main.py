@@ -1172,3 +1172,169 @@ def test_scheduler_all_subpaths_skipped_does_not_verify_cred_or_poison_idle(
     assert t.credential_key not in sched._in_flight_unverified_creds
     assert t.target_key not in sched._idle_since
     assert t.target_key in sched._completed_once
+
+
+def test_clock_skew_pauses_rate_limits_isolates_and_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Covers ahead pause, audit JSONL, rate-limit, per-IP isolation, recovery, fail-open, disabled, and behind warning."""
+    import json
+    import log_sync.main as main_mod
+
+    # 1. Ahead > threshold pauses target cleanly without touching creds, idle, inflight, or breaker
+    monkeypatch.setattr(main_mod, "probe_smb_clock_skew", lambda ip, port, timeout_sec=5.0: 150.0)
+    cfg = make_app_config(
+        global_overrides={"max_clock_ahead_sec": 60},
+        targets=[make_target_dict(name="win_a", ip="10.10.1.11", domain="FACTORY")],
+        tmp_path=tmp_path,
+    )
+    calls = 0
+
+    class _Runner:
+        def terminate_all_active(self, grace_sec: float = 5.0) -> None:
+            pass
+
+        def execute(self, inv, timeout_sec, missing_is_idle, shutdown_event):
+            nonlocal calls
+            calls += 1
+            return _ok_result("ok")
+
+    breaker = CircuitBreaker()
+    audit = AuditLogger(tmp_path / "logs", "r_skew", 30, [])
+    sched = SyncScheduler(cfg, _Runner(), audit, breaker, run_once=True)  # type: ignore[arg-type]
+    assert sched.run() == EXIT_OK
+    t = cfg.targets[0]
+    assert calls == 0
+    assert not (tmp_path / "logs" / "inflight").exists() or list((tmp_path / "logs" / "inflight").glob("*.txt")) == []
+    assert not (tmp_path / "logs" / "pending" / "manifest.txt").exists()
+    assert t.credential_key not in sched._verified_creds
+    assert t.target_key not in sched._idle_since
+    assert not breaker.is_tripped()
+    assert not breaker.is_quarantined(t)
+
+    err1 = capsys.readouterr().err
+    assert "ERROR:" in err1 and "+150.00s ahead" in err1
+
+    jsonl_files = sorted((tmp_path / "logs" / "runs").glob("*.jsonl"))
+    assert len(jsonl_files) == 1
+    records = [json.loads(line) for line in jsonl_files[0].read_text(encoding="utf-8").splitlines()]
+    assert len(records) == 1
+    assert records[0]["status"] == "clock_skew"
+    assert records[0]["argv_redacted"] == []
+    assert records[0]["files_transferred"] == 0
+    assert records[0]["bytes_transferred"] == 0
+    assert records[0]["errors"] == 1
+
+    # 2. Rate-limiting: second skewed cycle within 1h emits no ERROR; >1h emits a second ERROR
+    sched._execute_target(t)
+    assert "ERROR:" not in capsys.readouterr().err
+    sched._clock_skew_ips[t.ip] = (150.0, time.time() - 3601)
+    sched._execute_target(t)
+    assert "ERROR:" in capsys.readouterr().err
+
+    # 3. Auto-recovery: cycle returning +5.0 resumes syncing and prints INFO recovery message
+    monkeypatch.setattr(main_mod, "probe_smb_clock_skew", lambda ip, port, timeout_sec=5.0: 5.0)
+    sched._execute_target(t)
+    out_rec = capsys.readouterr().out
+    assert "INFO:" in out_rec and "recovered" in out_rec
+    assert calls == 1
+    assert t.ip not in sched._clock_skew_ips
+
+    # 4. Per-IP isolation for shared AD credentials
+    tmp_iso = tmp_path / "iso"
+    cfg_iso = make_app_config(
+        global_overrides={"max_clock_ahead_sec": 60, "max_concurrent_targets": 2},
+        targets=[
+            make_target_dict(name="ad_a", ip="10.10.1.21", domain="FACTORY", username="svc"),
+            make_target_dict(name="ad_b", ip="10.10.1.22", domain="FACTORY", username="svc"),
+        ],
+        tmp_path=tmp_iso,
+    )
+    executed_ips: list[str] = []
+
+    class _IsoRunner:
+        def terminate_all_active(self, grace_sec: float = 5.0) -> None:
+            pass
+
+        def execute(self, inv, timeout_sec, missing_is_idle, shutdown_event):
+            executed_ips.append(inv.env["RCLONE_CONFIG_SRC_HOST"])
+            return _ok_result("ok")
+
+    monkeypatch.setattr(
+        main_mod,
+        "probe_smb_clock_skew",
+        lambda ip, port, timeout_sec=5.0: 150.0 if ip == "10.10.1.21" else 2.0,
+    )
+    b_iso = CircuitBreaker()
+    a_iso = AuditLogger(tmp_iso / "logs", "r_iso", 30, [])
+    s_iso = SyncScheduler(cfg_iso, _IsoRunner(), a_iso, b_iso, run_once=True)  # type: ignore[arg-type]
+    assert s_iso.run() == EXIT_OK
+    assert executed_ips == ["10.10.1.22"]
+    assert not b_iso.is_tripped()
+    assert cfg_iso.targets[1].credential_key in s_iso._verified_creds
+
+    # 5. Fail-open: probe returning None still calls runner.execute
+    calls_none = 0
+
+    class _NoneRunner:
+        def terminate_all_active(self, grace_sec: float = 5.0) -> None:
+            pass
+
+        def execute(self, inv, timeout_sec, missing_is_idle, shutdown_event):
+            nonlocal calls_none
+            calls_none += 1
+            return _ok_result("ok")
+
+    monkeypatch.setattr(main_mod, "probe_smb_clock_skew", lambda ip, port, timeout_sec=5.0: None)
+    s_none = SyncScheduler(cfg, _NoneRunner(), audit, CircuitBreaker(), run_once=True)  # type: ignore[arg-type]
+    assert s_none.run() == EXIT_OK
+    assert calls_none == 1
+
+    # 6. Disabled (max_clock_ahead_sec=0): probe is never called
+    probe_called = False
+
+    def _boom_probe(ip, port, timeout_sec=5.0):
+        nonlocal probe_called
+        probe_called = True
+        return 999.0
+
+    monkeypatch.setattr(main_mod, "probe_smb_clock_skew", _boom_probe)
+    cfg_off = make_app_config(
+        global_overrides={"max_clock_ahead_sec": 0},
+        targets=[make_target_dict(name="win_off", ip="10.10.1.30")],
+        tmp_path=tmp_path / "off",
+    )
+    s_off = SyncScheduler(cfg_off, _NoneRunner(), audit, CircuitBreaker(), run_once=True)  # type: ignore[arg-type]
+    assert s_off.run() == EXIT_OK
+    assert not probe_called
+
+    # 7. Behind-clock warning on subfolder_date_format target still calls runner.execute
+    calls_behind = 0
+
+    class _BehindRunner:
+        def terminate_all_active(self, grace_sec: float = 5.0) -> None:
+            pass
+
+        def execute(self, inv, timeout_sec, missing_is_idle, shutdown_event):
+            nonlocal calls_behind
+            calls_behind += 1
+            return _ok_result("ok")
+
+    monkeypatch.setattr(main_mod, "probe_smb_clock_skew", lambda ip, port, timeout_sec=5.0: -150.0)
+    cfg_behind = make_app_config(
+        global_overrides={"max_clock_ahead_sec": 60},
+        targets=[
+            make_target_dict(
+                name="win_behind",
+                ip="10.10.1.40",
+                max_depth=2,
+                subfolder_date_format="%Y-%m-%d-%H-%M",
+            )
+        ],
+        tmp_path=tmp_path / "behind",
+    )
+    capsys.readouterr()
+    s_behind = SyncScheduler(cfg_behind, _BehindRunner(), audit, CircuitBreaker(), run_once=True)  # type: ignore[arg-type]
+    assert s_behind.run() == EXIT_OK
+    assert calls_behind == 1
+    assert "WARNING:" in capsys.readouterr().err

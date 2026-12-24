@@ -39,8 +39,10 @@ from log_sync.config import (
 )
 from log_sync.runner import (
     CircuitBreaker,
+    RunResult,
     SubprocessRunner,
     build_copy_invocation,
+    probe_smb_clock_skew,
     resolve_folder_subpaths,
     resolve_subfolder_filters,
 )
@@ -126,6 +128,8 @@ class SyncScheduler:
         self._in_flight_unverified_creds: set[tuple[str | None, str, str | None]] = set()
         self._idle_since: dict[tuple[str, str, str, str], float | None] = {}
         self._last_idle_alert: dict[tuple[str, str, str, str], float] = {}
+        self._clock_skew_ips: dict[str, tuple[float, float]] = {}
+        self._clock_behind_alerts: dict[tuple[str, str, str, str], float] = {}
         self._completed_once: set[tuple[str, str, str, str]] = set()
         self._heartbeat_path = Path(self.config.global_.log_dir) / "heartbeat.log"
         self._heartbeat_interval_sec = 10.0
@@ -442,6 +446,88 @@ class SyncScheduler:
                 or self.shutdown_event.is_set()
             ):
                 return
+
+            max_ahead = self.config.global_.max_clock_ahead_sec
+            if max_ahead > 0:
+                skew_sec = probe_smb_clock_skew(
+                    target.ip,
+                    target.port,
+                    timeout_sec=min(5.0, float(target.contimeout_sec)),
+                )
+                now_ts = time.time()
+                if skew_sec is not None and skew_sec > max_ahead:
+                    err_summary = (
+                        f"Remote SMB clock on {target.ip}:{target.port} is "
+                        f"{skew_sec:+.2f}s ahead of collector UTC "
+                        f"(threshold {max_ahead}s); pausing target '{target.name}' "
+                        f"until clock is corrected."
+                    )
+                    should_alert = False
+                    with self._state_lock:
+                        prev = self._clock_skew_ips.get(target.ip)
+                        if prev is None or (now_ts - prev[1]) >= 3600:
+                            self._clock_skew_ips[target.ip] = (skew_sec, now_ts)
+                            should_alert = True
+                        else:
+                            self._clock_skew_ips[target.ip] = (skew_sec, prev[1])
+                    if should_alert:
+                        print(f"ERROR: {err_summary}", file=sys.stderr)
+
+                    skew_result = RunResult(
+                        status="clock_skew",
+                        exit_code=None,
+                        duration_sec=0.0,
+                        files_transferred=0,
+                        bytes_transferred=0,
+                        errors=1,
+                        error_summary=err_summary,
+                        lockout_match=None,
+                        raw_stderr_tail=[],
+                    )
+                    try:
+                        self.audit.log_event(
+                            target_name=target.name,
+                            folder_resolved=target.smb_full_path,
+                            result=skew_result,
+                            invocation=None,
+                        )
+                        with self._state_lock:
+                            self._audit_write_ok = True
+                    except Exception as exc:
+                        with self._state_lock:
+                            self._audit_write_ok = False
+                        print(
+                            f"ERROR: Failed to write audit log for '{target.name}': {exc}",
+                            file=sys.stderr,
+                        )
+                    with self._state_lock:
+                        self._completed_once.add(target.target_key)
+                    return
+
+                if skew_sec is not None:
+                    with self._state_lock:
+                        prev_skew = self._clock_skew_ips.pop(target.ip, None)
+                    if prev_skew is not None:
+                        print(
+                            f"INFO: Remote SMB clock on {target.ip}:{target.port} recovered "
+                            f"({skew_sec:+.2f}s vs collector UTC, threshold {max_ahead}s); "
+                            f"resuming target '{target.name}'.",
+                            flush=True,
+                        )
+                    if skew_sec < -max_ahead and target.subfolder_date_format:
+                        should_warn = False
+                        with self._state_lock:
+                            last_warn = self._clock_behind_alerts.get(target.target_key, 0.0)
+                            if (now_ts - last_warn) >= 3600:
+                                self._clock_behind_alerts[target.target_key] = now_ts
+                                should_warn = True
+                        if should_warn:
+                            print(
+                                f"WARNING: Remote SMB clock on {target.ip}:{target.port} is "
+                                f"{skew_sec:+.2f}s behind collector UTC (target '{target.name}'); "
+                                f"subfolder_date_format time pruning may miss folders.",
+                                file=sys.stderr,
+                            )
 
             now_utc = datetime.now(timezone.utc)
             subpaths = resolve_folder_subpaths(

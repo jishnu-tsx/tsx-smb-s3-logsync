@@ -19,6 +19,7 @@ from log_sync.runner import (
     SubprocessRunner,
     build_copy_invocation,
     detect_lockout_error,
+    probe_smb_clock_skew,
     resolve_folder_subpaths,
     resolve_subfolder_filters,
 )
@@ -685,3 +686,88 @@ def test_resolve_subfolder_filters_and_invocation_order() -> None:
     # Neither field set -> None (preserves legacy behavior)
     t_plain = TargetConfig.model_validate(make_target_dict(max_depth=2))
     assert resolve_subfolder_filters(t_plain, now_utc, "Asia/Kolkata", "12h") is None
+
+
+def _build_smb2_neg_response(
+    *,
+    protocol_id: bytes = b"\xfeSMB",
+    status: int = 0,
+    command: int = 0,
+    struct_size: int = 65,
+    filetime: int | None = None,
+) -> bytes:
+    """Build a synthetic SMB2 NEGOTIATE response framed with NetBIOS length header."""
+    import struct
+
+    if filetime is None:
+        filetime = int((time.time() + 11644473600) * 10_000_000)
+    hdr = struct.pack(
+        "<4sHHIHHIIQIIQ16s",
+        protocol_id, 64, 0, status, command, 1, 0, 0, 0, 0, 0, 0, b"\x00" * 16,
+    )
+    body = bytearray(64)
+    struct.pack_into("<H", body, 0, struct_size)
+    struct.pack_into("<Q", body, 40, filetime)
+    payload = hdr + bytes(body)
+    return struct.pack(">I", len(payload)) + payload
+
+
+def test_probe_smb_clock_skew_mock_server() -> None:
+    """Verifies SMB2 NEGOTIATE skew calculation for ahead, in-sync, behind, and fail-open cases."""
+    import socket
+
+    def _run_with_response(resp_bytes: bytes | None, *, truncate: bool = False) -> float | None:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(1)
+
+        def _serve() -> None:
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    req = conn.recv(4096)
+                    assert req[4:8] == b"\xfeSMB"
+                    if resp_bytes is None:
+                        return
+                    data = resp_bytes[:20] if truncate else resp_bytes
+                    conn.sendall(data)
+            finally:
+                srv.close()
+
+        t = threading.Thread(target=_serve, daemon=True)
+        t.start()
+        try:
+            return probe_smb_clock_skew("127.0.0.1", port, timeout_sec=2.0)
+        finally:
+            t.join(timeout=2.0)
+
+    # +180s ahead
+    ft_ahead = int((time.time() + 180 + 11644473600) * 10_000_000)
+    skew_ahead = _run_with_response(_build_smb2_neg_response(filetime=ft_ahead))
+    assert skew_ahead is not None and abs(skew_ahead - 180.0) <= 2.0
+
+    # In sync (0s)
+    ft_sync = int((time.time() + 11644473600) * 10_000_000)
+    skew_sync = _run_with_response(_build_smb2_neg_response(filetime=ft_sync))
+    assert skew_sync is not None and abs(skew_sync) <= 2.0
+
+    # -180s behind
+    ft_behind = int((time.time() - 180 + 11644473600) * 10_000_000)
+    skew_behind = _run_with_response(_build_smb2_neg_response(filetime=ft_behind))
+    assert skew_behind is not None and abs(skew_behind + 180.0) <= 2.0
+
+    # Fail-open cases
+    assert _run_with_response(None) is None  # EOF immediately
+    assert _run_with_response(_build_smb2_neg_response(), truncate=True) is None  # truncated
+    assert _run_with_response(_build_smb2_neg_response(protocol_id=b"HTTP")) is None  # non-SMB2
+    assert _run_with_response(_build_smb2_neg_response(status=0xC000000D)) is None  # non-zero NT status
+    assert _run_with_response(_build_smb2_neg_response(filetime=0)) is None  # zero FILETIME
+
+    # Unreachable / closed port
+    tmp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    tmp_sock.bind(("127.0.0.1", 0))
+    closed_port = tmp_sock.getsockname()[1]
+    tmp_sock.close()
+    assert probe_smb_clock_skew("127.0.0.1", closed_port, timeout_sec=1.0) is None

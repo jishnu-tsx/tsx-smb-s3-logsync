@@ -370,3 +370,5 @@ sed "s|^APP_DIR=.*|APP_DIR=\"\${APP_DIR:-${APP_DIR}}\"|" \
   sudo tee /usr/local/sbin/smb-s3-log-sync-healthcheck.sh >/dev/null
 sudo chown root:root /usr/local/sbin/smb-s3-log-sync-healthcheck.sh
 sudo chmod 0750 /usr/local/sbin/smb-s3-log-sync-healthcheck.sh
+
+smb-s3-log-sync/.venv/bin/python3 -c 'from log_sync.runner import probe_smb_clock_skew; print(probe_smb_clock_skew("<WIN_IP>", 445))'

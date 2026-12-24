@@ -7,9 +7,12 @@ import json
 import os
 import re
 import signal
+import socket
+import struct
 import subprocess
 import threading
 import time
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -96,6 +99,95 @@ _ALLOWLISTED_ENV_KEYS = (
     "AWS_SDK_LOAD_CONFIG",
     "SSL_CERT_FILE",
 )
+
+
+_SMB2_HEADER_STRUCT = struct.Struct("<4sHHIHHIIQIIQ16s")
+_SMB2_NEG_REQ_STRUCT = struct.Struct("<HHHHI16sQ4H")
+_SMB2_DIALECTS = (0x0202, 0x0210, 0x0300, 0x0302)
+_FILETIME_EPOCH_DIFF = 11644473600
+_FILETIME_TICKS_PER_SEC = 10_000_000
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    """Read exactly n bytes from sock or raise EOFError."""
+    chunks: list[bytes] = []
+    remaining = n
+    while remaining > 0:
+        data = sock.recv(remaining)
+        if not data:
+            raise EOFError(f"Socket closed with {remaining} byte(s) remaining")
+        chunks.append(data)
+        remaining -= len(data)
+    return b"".join(chunks)
+
+
+def probe_smb_clock_skew(
+    ip: str,
+    port: int = 445,
+    timeout_sec: float = 5.0,
+) -> float | None:
+    """Send a pre-auth SMB2 NEGOTIATE probe and return remote clock skew in seconds.
+
+    Positive values indicate the remote host's UTC clock is ahead of the local
+    collector's UTC clock. Fails open (returns None) on network errors, timeouts,
+    malformed frames, non-zero SMB status, or zero FILETIME.
+    """
+    header = _SMB2_HEADER_STRUCT.pack(
+        b"\xfeSMB",
+        64,  # StructureSize
+        0,   # CreditCharge
+        0,   # Status
+        0,   # Command: NEGOTIATE
+        1,   # CreditRequest
+        0,   # Flags
+        0,   # NextCommand
+        0,   # MessageId
+        0,   # Reserved
+        0,   # TreeId
+        0,   # SessionId
+        b"\x00" * 16,  # Signature
+    )
+    body = _SMB2_NEG_REQ_STRUCT.pack(
+        36,  # StructureSize
+        len(_SMB2_DIALECTS),
+        1,   # SecurityMode (signing enabled)
+        0,   # Reserved
+        0,   # Capabilities
+        uuid.uuid4().bytes,
+        0,   # ClientStartTime
+        *_SMB2_DIALECTS,
+    )
+    payload = header + body
+    frame = struct.pack(">I", len(payload)) + payload
+
+    try:
+        with socket.create_connection((ip, port), timeout=timeout_sec) as sock:
+            sock.settimeout(timeout_sec)
+            t0 = time.time()
+            sock.sendall(frame)
+            nb_hdr = _recv_exact(sock, 4)
+            msg_len = struct.unpack(">I", nb_hdr)[0] & 0x00FFFFFF
+            if msg_len < 64 + 48 or msg_len > 65536:
+                return None
+            resp = _recv_exact(sock, msg_len)
+            t1 = time.time()
+    except (OSError, EOFError, struct.error, ValueError):
+        return None
+
+    if resp[0:4] != b"\xfeSMB":
+        return None
+    status = struct.unpack_from("<I", resp, 8)[0]
+    command = struct.unpack_from("<H", resp, 12)[0]
+    struct_size = struct.unpack_from("<H", resp, 64)[0]
+    if status != 0 or command != 0 or struct_size != 65:
+        return None
+
+    filetime = struct.unpack_from("<Q", resp, 64 + 40)[0]
+    if filetime == 0:
+        return None
+
+    remote_epoch = (filetime / _FILETIME_TICKS_PER_SEC) - _FILETIME_EPOCH_DIFF
+    return round(remote_epoch - ((t0 + t1) / 2.0), 2)
 
 
 def detect_lockout_error(text: str, *, is_error_level: bool = True) -> str | None:
@@ -530,7 +622,7 @@ def build_copy_invocation(
 class RunResult:
     """Structured outcome of a single rclone subprocess execution."""
 
-    status: Literal["ok", "idle", "error", "timeout", "lockout", "cancelled"]
+    status: Literal["ok", "idle", "error", "timeout", "lockout", "cancelled", "clock_skew"]
     exit_code: int | None
     duration_sec: float
     files_transferred: int
@@ -764,7 +856,7 @@ class SubprocessRunner:
         if not error_summary and exit_code not in (0, None):
             error_summary = f"rclone exited with code {exit_code}"
 
-        status: Literal["ok", "idle", "error", "timeout", "lockout", "cancelled"]
+        status: Literal["ok", "idle", "error", "timeout", "lockout", "cancelled", "clock_skew"]
         if final_lockout is not None:
             status = "lockout"
         elif cancelled:

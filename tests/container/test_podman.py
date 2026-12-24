@@ -56,7 +56,7 @@ def _write_test_config(
                 "polling_interval_sec": 30,
                 "max_age": None,
                 "min_age": "10s",
-                "bwlimit": "1M",
+                "bwlimit": 8,
                 "transfers": 1,
                 "checkers": 2,
                 "contimeout_sec": contimeout_sec,

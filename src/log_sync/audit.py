@@ -217,7 +217,7 @@ class AuditLogger:
         target_name: str,
         folder_resolved: str,
         result: RunResult,
-        invocation: RcloneInvocation,
+        invocation: RcloneInvocation | None = None,
         now_utc: datetime | None = None,
     ) -> None:
         """Append one audit event to the daily CSV and daily JSONL files, rotating on new day."""
@@ -233,7 +233,11 @@ class AuditLogger:
             .replace("\r", " ")
             .replace("\n", " ")[:300]
         )
-        redacted_argv = [self.redact(arg) for arg in invocation.redacted_argv]
+        redacted_argv = (
+            []
+            if invocation is None
+            else [self.redact(arg) for arg in invocation.redacted_argv]
+        )
         stderr_tail = (
             []
             if result.status in ("ok", "idle")
@@ -263,9 +267,9 @@ class AuditLogger:
             "bytes_transferred": result.bytes_transferred,
             "errors": result.errors,
             "error_summary": clean_summary,
-            "daily_append": invocation.daily_append,
-            "max_age": invocation.max_age,
-            "min_age": invocation.min_age,
+            "daily_append": invocation.daily_append if invocation is not None else False,
+            "max_age": invocation.max_age if invocation is not None else None,
+            "min_age": invocation.min_age if invocation is not None else None,
             "exit_code": result.exit_code,
             "argv_redacted": redacted_argv,
             "stderr_tail": stderr_tail,

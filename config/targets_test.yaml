@@ -45,7 +45,7 @@ targets:
     polling_interval_sec: 600       # Prod cadence (lower to 60 for rapid interactive testing)
     max_age: "20m"                  # Covers 10m interval + up to 5m runtime + buffer
     min_age: "15s"                  # Holds off brand-new folders still being written
-    bwlimit: "10M"
+    bwlimit: 80                     
     transfers: 2                    # Prod cap
     checkers: 4                     # Prod cap
     contimeout_sec: 15
@@ -82,7 +82,7 @@ targets:
     polling_interval_sec: 300
     max_age: "20m"
     min_age: "10s"
-    bwlimit: "4M"
+    bwlimit: 32
     transfers: 2
     checkers: 4
     contimeout_sec: 15
@@ -116,7 +116,7 @@ targets:
     polling_interval_sec: 300
     max_age: null
     min_age: "90s"
-    bwlimit: "4M"
+    bwlimit: 32
     transfers: 2
     checkers: 4
     contimeout_sec: 15
@@ -150,7 +150,7 @@ targets:
     polling_interval_sec: 300
     max_age: null
     min_age: null                   # Mandatory null when daily_append: true
-    bwlimit: "4M"
+    bwlimit: 32
     transfers: 1
     checkers: 2
     contimeout_sec: 15
@@ -188,7 +188,7 @@ targets:
     polling_interval_sec: 300
     max_age: null
     min_age: "10s"
-    bwlimit: "4M"
+    bwlimit: 32
     transfers: 2
     checkers: 4
     contimeout_sec: 15

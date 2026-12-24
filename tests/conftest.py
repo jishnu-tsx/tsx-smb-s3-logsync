@@ -88,7 +88,7 @@ def make_target_dict(**overrides: Any) -> dict[str, Any]:
         "polling_interval_sec": 300,
         "max_age": None,
         "min_age": "90s",
-        "bwlimit": "4M",
+        "bwlimit": 32,
         "transfers": 2,
         "checkers": 4,
         "contimeout_sec": 15,

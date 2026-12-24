@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from collections.abc import Mapping
 from datetime import datetime
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
@@ -40,7 +42,7 @@ FORBIDDEN_RCLONE_VERBS = frozenset({
 RCLONE_EXIT_DIR_NOT_FOUND = 3
 
 _DURATION_RE = re.compile(r"^(?P<num>\d+)(?P<unit>[smhd])$")
-_BWLIMIT_RE = re.compile(r"^(?P<num>\d+(?:\.\d+)?)(?P<unit>[KMGkmg]?)$")
+_BWLIMIT_MBPS_RE = re.compile(r"^(?P<num>\d+(?:\.\d+)?)\s*(?:mbps|mbit)?$", re.IGNORECASE)
 _TARGET_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _EXT_RE = re.compile(r"^[a-z0-9]{1,16}$")
 STRFTIME_DIRECTIVE_RE = re.compile(r"%%|(%[-#_0^]?[A-Za-z])")
@@ -135,17 +137,46 @@ def duration_to_seconds(duration: str | None) -> int:
     return int(match.group("num")) * _DURATION_MULTIPLIERS[match.group("unit")]
 
 
-def validate_bwlimit(raw: str) -> str:
-    """Validate a positive rclone bandwidth limit in Bytes/sec."""
-    if not isinstance(raw, str):
-        raise ValueError("bwlimit must be a string")
-    cleaned = raw.strip()
-    match = _BWLIMIT_RE.match(cleaned)
-    if not match:
-        raise ValueError(f"Invalid bwlimit '{raw}'; expected positive <num>[K|M|G]")
-    if float(match.group("num")) <= 0:
+def validate_bwlimit(raw: str | int | float) -> str:
+    """Validate a positive bandwidth limit in Mbps and convert to rclone MB/s ('<val>M').
+
+    Accepts positive numbers (e.g. ``32``, ``10.5``) or strings in Mbps
+    (e.g. ``"32"``, ``"32Mbps"``, ``"32 mbps"``). Divides by 8 to produce
+    rclone's ``--bwlimit`` value (e.g. ``32 Mbps -> "4M"``).
+    """
+    if isinstance(raw, bool):
+        raise ValueError(
+            "bwlimit must be a positive Mbps number or string (e.g. 32 or '32Mbps')"
+        )
+    if isinstance(raw, (int, float)):
+        if not math.isfinite(raw):
+            raise ValueError(f"Invalid bwlimit '{raw}'; expected finite positive Mbps")
+        mbps = Decimal(str(raw))
+    elif isinstance(raw, str):
+        cleaned = raw.strip()
+        match = _BWLIMIT_MBPS_RE.match(cleaned)
+        if not match:
+            raise ValueError(
+                f"Invalid bwlimit '{raw}'; expected positive Mbps (e.g. 32 or '32Mbps')"
+            )
+        mbps = Decimal(match.group("num"))
+    else:
+        raise ValueError(
+            "bwlimit must be a positive Mbps number or string (e.g. 32 or '32Mbps')"
+        )
+
+    if mbps <= 0:
         raise ValueError("bwlimit must be positive")
-    return cleaned.upper()
+
+    mbs = (mbps / Decimal(8)).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
+    if mbs <= 0:
+        raise ValueError(
+            f"bwlimit '{raw}' is too small to represent in rclone MB/s"
+        )
+    formatted = f"{mbs.normalize():f}"
+    if "." in formatted:
+        formatted = formatted.rstrip("0").rstrip(".")
+    return f"{formatted}M"
 
 
 class GlobalConfig(BaseModel):
@@ -162,6 +193,7 @@ class GlobalConfig(BaseModel):
     log_dir: str = "./logs"
     log_retention_days: int = Field(default=30, ge=1, le=365)
     idle_alert_hours: int = Field(default=24, ge=1, le=720)
+    max_clock_ahead_sec: int = Field(default=60, ge=0)
     rclone_binary: str = "rclone"
     ec2_metadata_disabled: bool = True
 
@@ -212,6 +244,7 @@ class GlobalConfig(BaseModel):
             "LOG_DIR": "log_dir",
             "LOG_RETENTION_DAYS": "log_retention_days",
             "IDLE_ALERT_HOURS": "idle_alert_hours",
+            "MAX_CLOCK_AHEAD_SEC": "max_clock_ahead_sec",
             "RCLONE_BINARY": "rclone_binary",
             "EC2_METADATA_DISABLED": "ec2_metadata_disabled",
         }
