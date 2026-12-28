@@ -13,7 +13,12 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from log_sync.config import GlobalConfig, S3Config, TargetConfig
-from log_sync.runner import SubprocessRunner, build_copy_invocation, resolve_folder_subpaths
+from log_sync.runner import (
+    RcloneInvocation,
+    SubprocessRunner,
+    build_copy_invocation,
+    resolve_folder_subpaths,
+)
 from tests.conftest import make_global_dict, make_s3_dict, make_target_dict
 
 pytestmark = pytest.mark.skipif(
@@ -39,6 +44,7 @@ def _run_local_copy(
     dst_dir: Path,
     dry_run: bool = False,
     missing_is_idle: bool = False,
+    now_utc: datetime | None = None,
 ):
     g = GlobalConfig.model_validate(make_global_dict())
     s3 = S3Config.model_validate(make_s3_dict())
@@ -49,18 +55,28 @@ def _run_local_copy(
         resolved_subpath=None,
         dry_run=dry_run,
         base_env=os.environ,
-        source_override=f"src:{src_dir}",
-        dest_override=f"dst:{dst_dir}",
-        env_overrides=_LOCAL_OVERRIDES,
+        now_utc=now_utc,
+    )
+    argv = list(inv.argv)
+    argv[2] = f"src:{src_dir}"
+    argv[3] = f"dst:{dst_dir}"
+    env = dict(inv.env)
+    env.update(_LOCAL_OVERRIDES)
+    local_inv = RcloneInvocation(
+        argv=argv,
+        env=env,
+        max_age=inv.max_age,
+        min_age=inv.min_age,
+        daily_append=inv.daily_append,
     )
     runner = SubprocessRunner()
     res = runner.execute(
-        inv,
+        local_inv,
         timeout_sec=30,
         missing_is_idle=missing_is_idle,
         shutdown_event=threading.Event(),
     )
-    return inv, res
+    return local_inv, res
 
 
 def test_e2e_extension_allowlist_nondestructive_and_stats(tmp_path: Path) -> None:
@@ -318,3 +334,140 @@ def test_e2e_dry_run_creates_zero_files(tmp_path: Path) -> None:
     _, res = _run_local_copy(target=target, src_dir=src, dst_dir=dst, dry_run=True)
     assert res.status == "ok"
     assert list(dst.iterdir()) == []
+
+
+def test_e2e_depth1_folder_pruning_with_max_depth_2(tmp_path: Path) -> None:
+    """With max_depth=2 and depth-1 pruning rules, copies only matching board folders."""
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    d_match = src / "machineA0id1[@$@]2026-12-22-12-08-05"
+    d_old_time = src / "machineA0id1[@$@]2026-12-22-03-10-00"
+    d_other_machine = src / "otherMachine0id9[@$@]2026-12-22-12-08-05"
+    d_deep = d_match / "nested"
+    for d in (d_match, d_old_time, d_other_machine, d_deep, dst):
+        d.mkdir(parents=True)
+
+    for f in (
+        d_match / "file1.xml",
+        d_match / "file2.XML",
+        d_match / "notes.csv",
+        d_match / "skip.tmp",
+        d_deep / "too_deep.xml",
+        d_old_time / "old.xml",
+        d_other_machine / "wrong.xml",
+        src / "stray_root.xml",
+    ):
+        f.write_text("payload", encoding="utf-8")
+        _age_file(f, 120)
+
+    ist = ZoneInfo("Asia/Kolkata")
+    now_utc = datetime(2026, 12, 22, 12, 8, 5, tzinfo=ist).astimezone(timezone.utc)
+
+    target = TargetConfig.model_validate(
+        make_target_dict(
+            daily_append=False,
+            max_depth=2,
+            max_age="5m",
+            min_age="10s",
+            subfolder_prefixes=["machineA0id1[@$@]"],
+            subfolder_date_format="%Y-%m-%d-%H-%M",
+            file_extensions=["xml", "csv"],
+        )
+    )
+    inv, res = _run_local_copy(
+        target=target,
+        src_dir=src,
+        dst_dir=dst,
+        now_utc=now_utc,
+    )
+    assert res.status == "ok"
+    assert inv.argv[inv.argv.index("--max-depth") + 1] == "2"
+    assert "--no-traverse" in inv.argv
+    assert "--fast-list" not in inv.argv
+    assert "- /*/" in inv.argv
+    copied = sorted(p.relative_to(dst).as_posix() for p in dst.rglob("*") if p.is_file())
+    assert copied == [
+        "machineA0id1[@$@]2026-12-22-12-08-05/file1.xml",
+        "machineA0id1[@$@]2026-12-22-12-08-05/file2.XML",
+        "machineA0id1[@$@]2026-12-22-12-08-05/notes.csv",
+    ]
+
+
+def test_e2e_subfolder_date_only_matches_leading_wildcard(tmp_path: Path) -> None:
+    """When subfolder_prefixes is empty, + /*<stem>*/ matches date/time anywhere in folder name."""
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    d_mid = src / "board1234-2026-12-22-12-08-05"
+    d_start = src / "2026-12-22-12-08-05"
+    d_old = src / "board1234-2026-12-22-03-10-00"
+    for d in (d_mid, d_start, d_old, dst):
+        d.mkdir(parents=True)
+
+    for f in (d_mid / "a.xml", d_start / "b.xml", d_old / "c.xml"):
+        f.write_text("payload", encoding="utf-8")
+        _age_file(f, 120)
+
+    ist = ZoneInfo("Asia/Kolkata")
+    now_utc = datetime(2026, 12, 22, 12, 8, 5, tzinfo=ist).astimezone(timezone.utc)
+
+    target = TargetConfig.model_validate(
+        make_target_dict(
+            daily_append=False,
+            max_depth=2,
+            max_age="5m",
+            min_age="10s",
+            subfolder_prefixes=[],
+            subfolder_date_format="-%Y-%m-%d-%H-%M-",
+            file_extensions=["xml"],
+        )
+    )
+    inv, res = _run_local_copy(
+        target=target,
+        src_dir=src,
+        dst_dir=dst,
+        now_utc=now_utc,
+    )
+    assert res.status == "ok"
+    assert "+ /*-2026-12-22-12-08-*/" in inv.argv
+    copied = sorted(p.relative_to(dst).as_posix() for p in dst.rglob("*") if p.is_file())
+    assert copied == ["board1234-2026-12-22-12-08-05/a.xml"]
+
+
+def test_e2e_subfolder_seconds_wildcard_and_fractional(tmp_path: Path) -> None:
+    """Wildcards %S -> [0-9][0-9] and %f -> * in rclone filters while preserving --max-age."""
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    d_match = src / "12-08-42.123456_2026-12-22"
+    d_single = src / "12-08-5.99_2026-12-22"
+    d_old = src / "03-10-00.000001_2026-12-22"
+    for d in (d_match, d_single, d_old, dst):
+        d.mkdir(parents=True)
+
+    for f in (d_match / "ok.xml", d_single / "bad_pad.xml", d_old / "old.xml"):
+        f.write_text("payload", encoding="utf-8")
+        _age_file(f, 120)
+
+    ist = ZoneInfo("Asia/Kolkata")
+    now_utc = datetime(2026, 12, 22, 12, 8, 5, tzinfo=ist).astimezone(timezone.utc)
+
+    target = TargetConfig.model_validate(
+        make_target_dict(
+            daily_append=False,
+            max_depth=2,
+            max_age="5m",
+            min_age="10s",
+            subfolder_prefixes=[],
+            subfolder_date_format="%H-%M-%S.%f_%Y-%m-%d",
+            file_extensions=["xml"],
+        )
+    )
+    inv, res = _run_local_copy(
+        target=target,
+        src_dir=src,
+        dst_dir=dst,
+        now_utc=now_utc,
+    )
+    assert res.status == "ok"
+    assert "+ /*12-08-[0-9][0-9].*_2026-12-22*/" in inv.argv
+    copied = sorted(p.relative_to(dst).as_posix() for p in dst.rglob("*") if p.is_file())
+    assert copied == ["12-08-42.123456_2026-12-22/ok.xml"]

@@ -8,44 +8,44 @@ Run all commands below from inside [smb-s3-log-sync](file:///mnt/windows/techsta
 
 ---
 
-### 1. Without Podman (Local `.venv` + System `rclone`)
+### 1. Without Podman (Local `.venv` + `bin/envinit` + System `rclone`)
 
 > Requires `rclone` on `PATH` (or `RCLONE_BINARY` set in `.env`). Default `LOCK_FILE=./logs/.sync.lock` and `LOG_DIR=./logs` work both locally and inside Podman (`WORKDIR /app`).
 
 - **Validate config & `rclone` only:**
 
   ```bash
-  .venv/bin/python -m log_sync.main --config config/targets.yaml --env-file .env --validate-only
+  bin/envinit --env-file .env .venv/bin/python -m log_sync.main --config config/targets.yaml --validate-only
   ```
 
 - **With `--dry-run` (single pass, no files uploaded):**
 
   ```bash
-  .venv/bin/python -m log_sync.main --config config/targets.yaml --env-file .env --dry-run --once
+  bin/envinit --env-file .env .venv/bin/python -m log_sync.main --config config/targets.yaml --dry-run --once
   ```
 
 - **With `--dry-run` (continuous 24x7 polling loop):**
 
   ```bash
-  .venv/bin/python -m log_sync.main --config config/targets.yaml --env-file .env --dry-run
+  bin/envinit --env-file .env .venv/bin/python -m log_sync.main --config config/targets.yaml --dry-run
   ```
 
 - **Without `--dry-run` (live single pass):**
 
   ```bash
-  .venv/bin/python -m log_sync.main --config config/targets.yaml --env-file .env --once
+  bin/envinit --env-file .env .venv/bin/python -m log_sync.main --config config/targets.yaml --once
   ```
 
 - **Without `--dry-run` (live 24x7 daemon):**
 
   ```bash
-  .venv/bin/python -m log_sync.main --config config/targets.yaml --env-file .env
+  bin/envinit --env-file .env .venv/bin/python -m log_sync.main --config config/targets.yaml
   ```
 
 - **Manual post-outage backfill (live one-shot with wider `--max-age-override`):**
 
   ```bash
-  .venv/bin/python -m log_sync.main --config config/targets.yaml --env-file .env --once --max-age-override 72h
+  bin/envinit --env-file .env .venv/bin/python -m log_sync.main --config config/targets.yaml --once --max-age-override 72h
   ```
 
 ---
@@ -141,3 +141,17 @@ podman build -f Containerfile -t localhost/smb-s3-log-sync:latest .
 - **Rootless:** install [smb-s3-log-sync.rootless.container](file:///mnt/windows/techstax/codebases/rclone-smb-stripped/final-repo/smb-s3-log-sync/deploy/smb-s3-log-sync.rootless.container) to `~/.config/containers/systemd/smb-s3-log-sync.container` (with `sudo loginctl enable-linger <user>`).
 - **Rootful:** install [smb-s3-log-sync.rootful.container](file:///mnt/windows/techstax/codebases/rclone-smb-stripped/final-repo/smb-s3-log-sync/deploy/smb-s3-log-sync.rootful.container) to `/etc/containers/systemd/smb-s3-log-sync.container` (with `/opt/smb-s3-log-sync/logs` owned by `1000:1000`).
 - To test a Quadlet in dry-run mode temporarily, append `--dry-run` to its `Exec=` line, run `daemon-reload`, and remove `--dry-run` before going live.
+
+#### Option D: Native `systemd` Service & Host-Side Heartbeat Health Check
+
+Install [smb-s3-log-sync.service](file:///mnt/windows/techstax/codebases/rclone-smb-stripped/final-repo/smb-s3-log-sync/deploy/smb-s3-log-sync.service) (substituting resolved numeric UID/GID from `getent passwd <user>` for numeric usernames such as `4515283`, see [ubuntu-deploy-guide.md](file:///mnt/windows/techstax/codebases/rclone-smb-stripped/final-repo/smb-s3-log-sync/ubuntu-deploy-guide.md)) to `/etc/systemd/system/smb-s3-log-sync.service`.
+
+The daemon writes `<LOG_DIR>/heartbeat.log` (`ts`, `overdue_at`, `audit_ok`, `active_workers`) every 10s. Install [smb-s3-log-sync-healthcheck.sh](file:///mnt/windows/techstax/codebases/rclone-smb-stripped/final-repo/smb-s3-log-sync/deploy/smb-s3-log-sync-healthcheck.sh) and [smb-s3-log-sync-healthcheck.cron](file:///mnt/windows/techstax/codebases/rclone-smb-stripped/final-repo/smb-s3-log-sync/deploy/smb-s3-log-sync-healthcheck.cron) as `root` to detect hung schedulers, stopped processes, overdue workers, audit write/rotation failures, and zombie `rclone` processes:
+
+```bash
+sudo install -o root -g root -m 0750 deploy/smb-s3-log-sync-healthcheck.sh /usr/local/sbin/smb-s3-log-sync-healthcheck.sh
+sudo install -o root -g root -m 0644 deploy/smb-s3-log-sync-healthcheck.cron /etc/cron.d/smb-s3-log-sync-healthcheck
+sudo touch /var/log/smb-s3-log-sync-healthcheck.log && sudo chmod 0640 /var/log/smb-s3-log-sync-healthcheck.log
+```
+
+Verify the heartbeat file (`cat /opt/smb-s3-log-sync/logs/heartbeat.log`), run `sudo /usr/local/sbin/smb-s3-log-sync-healthcheck.sh` (`fail_count` in `/run/smb-s3-log-sync-healthcheck/fail_count` should stay `0`), and confirm cron execution via `sudo journalctl -u cron -n 20 --no-pager`.

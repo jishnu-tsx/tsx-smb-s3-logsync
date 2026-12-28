@@ -1,14 +1,19 @@
-"""Thread-safe rotating CSV and JSONL audit logger with secret redaction and retention pruning."""
+"""Thread-safe daily rotating CSV and JSONL audit logger with zip archiving and retention pruning."""
 
 from __future__ import annotations
 
 import csv
 import json
+import os
 import re
+import tempfile
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+import zipfile
+from collections import defaultdict
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from log_sync.runner import RcloneInvocation, RunResult
 
@@ -25,12 +30,21 @@ CSV_COLUMNS = [
     "error_summary",
 ]
 
-_CSV_NAME_RE = re.compile(r"^audit-(\d{4})-(\d{2})\.csv$")
+_DAILY_CSV_NAME_RE = re.compile(r"^audit-(\d{4})-(\d{2})-(\d{2})\.csv$")
+_MONTHLY_CSV_NAME_RE = re.compile(r"^audit-(\d{4})-(\d{2})\.csv$")
 _JSONL_NAME_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})\.jsonl$")
+_ZIP_NAME_RE = re.compile(r"^audit-(\d{4})-(\d{2})-(\d{2})\.zip$")
+
+
+def _parse_ymd(match: re.Match[str]) -> date | None:
+    try:
+        return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    except ValueError:
+        return None
 
 
 class AuditLogger:
-    """Thread-safe rotating CSV/JSONL logger with secret redaction and log retention."""
+    """Thread-safe daily rotating CSV/JSONL logger with zip archiving and log retention."""
 
     def __init__(
         self,
@@ -38,11 +52,14 @@ class AuditLogger:
         run_id: str,
         retention_days: int,
         secrets_to_redact: list[str],
+        tz_name: str = "Asia/Kolkata",
+        now_utc: datetime | None = None,
     ) -> None:
         self.log_dir = Path(log_dir)
         self.runs_dir = self.log_dir / "runs"
         self.run_id = run_id
         self.retention_days = retention_days
+        self.tz = ZoneInfo(tz_name)
         self._lock = threading.Lock()
         self._secrets = sorted(
             {s for s in secrets_to_redact if s},
@@ -53,8 +70,18 @@ class AuditLogger:
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.runs_dir.mkdir(parents=True, exist_ok=True)
 
-        self.prune_old_logs()
+        ts_utc = self._normalize_utc(now_utc)
+        self._last_rotated_date: date | None = None
+        self._rotate_unlocked(ts_utc.astimezone(self.tz).date(), create_today=False)
+        self._prune_unlocked(ts_utc)
         self._last_prune_mono = time.monotonic()
+
+    @staticmethod
+    def _normalize_utc(now_utc: datetime | None) -> datetime:
+        return (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+
+    def _local_date(self, ts_utc: datetime) -> date:
+        return ts_utc.astimezone(self.tz).date()
 
     def redact(self, text: str) -> str:
         """Scrub all configured secrets from text."""
@@ -65,6 +92,125 @@ class AuditLogger:
             out = out.replace(secret, "***REDACTED***")
         return out
 
+    def _ensure_daily_files_unlocked(self, day: date) -> tuple[Path, Path]:
+        date_str = day.strftime("%Y-%m-%d")
+        csv_path = self.log_dir / f"audit-{date_str}.csv"
+        jsonl_path = self.runs_dir / f"{date_str}.jsonl"
+
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        self.runs_dir.mkdir(parents=True, exist_ok=True)
+
+        if not csv_path.exists() or csv_path.stat().st_size == 0:
+            with csv_path.open("a", encoding="utf-8", newline="") as f_csv:
+                writer = csv.writer(f_csv)
+                writer.writerow(CSV_COLUMNS)
+                f_csv.flush()
+
+        if not jsonl_path.exists():
+            with jsonl_path.open("a", encoding="utf-8") as f_jsonl:
+                f_jsonl.flush()
+
+        return csv_path, jsonl_path
+
+    def _archive_day_files(self, zip_path: Path, files: list[Path]) -> None:
+        """Atomically zip a day's audit CSV and JSONL files into log_dir and delete originals."""
+        fd, tmp_name = tempfile.mkstemp(
+            dir=self.log_dir,
+            prefix=f".{zip_path.stem}.",
+            suffix=".zip.tmp",
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        new_names = {p.name for p in files}
+        try:
+            with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                if zip_path.exists():
+                    with zipfile.ZipFile(zip_path, "r") as existing_zf:
+                        for info in existing_zf.infolist():
+                            if info.filename not in new_names:
+                                zf.writestr(info, existing_zf.read(info.filename))
+                for src in files:
+                    zf.write(src, arcname=src.name)
+            with tmp_path.open("rb") as fh:
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, zip_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+        for src in files:
+            src.unlink(missing_ok=True)
+
+    def _rotate_unlocked(self, current_date: date, *, create_today: bool) -> list[Path]:
+        """Zip any unarchived daily logs older than current_date and optionally create today's files."""
+        pending_by_date: dict[date, list[Path]] = defaultdict(list)
+
+        if self.log_dir.exists():
+            for entry in sorted(self.log_dir.iterdir()):
+                if not entry.is_file():
+                    continue
+                m = _DAILY_CSV_NAME_RE.match(entry.name)
+                if not m:
+                    continue
+                file_date = _parse_ymd(m)
+                if file_date is not None and file_date < current_date:
+                    pending_by_date[file_date].append(entry)
+
+        if self.runs_dir.exists():
+            for entry in sorted(self.runs_dir.iterdir()):
+                if not entry.is_file():
+                    continue
+                m = _JSONL_NAME_RE.match(entry.name)
+                if not m:
+                    continue
+                file_date = _parse_ymd(m)
+                if file_date is not None and file_date < current_date:
+                    pending_by_date[file_date].append(entry)
+
+        archived: list[Path] = []
+        for file_date in sorted(pending_by_date):
+            zip_path = self.log_dir / f"audit-{file_date.strftime('%Y-%m-%d')}.zip"
+            self._archive_day_files(zip_path, pending_by_date[file_date])
+            archived.append(zip_path)
+
+        if create_today:
+            self._ensure_daily_files_unlocked(current_date)
+
+        return archived
+
+    def rotate_if_needed(
+        self,
+        now_utc: datetime | None = None,
+        *,
+        create_today: bool = True,
+    ) -> list[Path]:
+        """Rotate previous days' logs to zip archives once per local day."""
+        ts_utc = self._normalize_utc(now_utc)
+        today = self._local_date(ts_utc)
+        with self._lock:
+            if self._last_rotated_date == today:
+                return []
+            archived = self._rotate_unlocked(today, create_today=create_today)
+            self._last_rotated_date = today
+            if archived or (time.monotonic() - self._last_prune_mono) >= 86400:
+                self._prune_unlocked(ts_utc)
+                self._last_prune_mono = time.monotonic()
+            return archived
+
+    def rotate_logs(
+        self,
+        now_utc: datetime | None = None,
+        *,
+        create_today: bool = True,
+    ) -> list[Path]:
+        """Unconditionally check and zip prior days' logs, optionally creating today's files."""
+        ts_utc = self._normalize_utc(now_utc)
+        today = self._local_date(ts_utc)
+        with self._lock:
+            archived = self._rotate_unlocked(today, create_today=create_today)
+            self._last_rotated_date = today
+            return archived
+
     def log_event(
         self,
         *,
@@ -74,11 +220,13 @@ class AuditLogger:
         invocation: RcloneInvocation,
         now_utc: datetime | None = None,
     ) -> None:
-        """Append one audit event to the monthly CSV and daily JSONL files."""
-        ts = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
-        timestamp_str = ts.strftime("%Y-%m-%dT%H:%M:%SZ")
-        csv_path = self.log_dir / f"audit-{ts.strftime('%Y-%m')}.csv"
-        jsonl_path = self.runs_dir / f"{ts.strftime('%Y-%m-%d')}.jsonl"
+        """Append one audit event to the daily CSV and daily JSONL files, rotating on new day."""
+        ts_utc = self._normalize_utc(now_utc)
+        event_date = self._local_date(ts_utc)
+        date_str = event_date.strftime("%Y-%m-%d")
+        timestamp_str = ts_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        csv_path = self.log_dir / f"audit-{date_str}.csv"
+        jsonl_path = self.runs_dir / f"{date_str}.jsonl"
 
         clean_summary = (
             self.redact(result.error_summary)
@@ -124,8 +272,12 @@ class AuditLogger:
         }
 
         with self._lock:
-            if (time.monotonic() - self._last_prune_mono) >= 86400:
-                self._prune_unlocked(ts)
+            rotated: list[Path] = []
+            if self._last_rotated_date is None or event_date > self._last_rotated_date:
+                rotated = self._rotate_unlocked(event_date, create_today=False)
+                self._last_rotated_date = event_date
+            if rotated or (time.monotonic() - self._last_prune_mono) >= 86400:
+                self._prune_unlocked(ts_utc)
                 self._last_prune_mono = time.monotonic()
 
             need_header = not csv_path.exists() or csv_path.stat().st_size == 0
@@ -141,15 +293,15 @@ class AuditLogger:
                 f_jsonl.flush()
 
     def prune_old_logs(self, now_utc: datetime | None = None) -> int:
-        """Delete rotated CSV and JSONL files older than retention_days."""
-        ts = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        """Delete rotated zip archives, CSV, and JSONL files older than retention_days."""
+        ts_utc = self._normalize_utc(now_utc)
         with self._lock:
-            deleted = self._prune_unlocked(ts)
+            deleted = self._prune_unlocked(ts_utc)
             self._last_prune_mono = time.monotonic()
             return deleted
 
     def _prune_unlocked(self, now_utc: datetime) -> int:
-        cutoff_dt = now_utc - timedelta(days=self.retention_days)
+        cutoff_dt = now_utc.astimezone(self.tz) - timedelta(days=self.retention_days)
         cutoff_ym = (cutoff_dt.year, cutoff_dt.month)
         cutoff_date = cutoff_dt.date()
         deleted = 0
@@ -158,13 +310,17 @@ class AuditLogger:
             for entry in self.log_dir.iterdir():
                 if not entry.is_file():
                     continue
-                m = _CSV_NAME_RE.match(entry.name)
-                if not m:
+                if m := _ZIP_NAME_RE.match(entry.name) or _DAILY_CSV_NAME_RE.match(entry.name):
+                    file_date = _parse_ymd(m)
+                    if file_date is not None and file_date < cutoff_date:
+                        entry.unlink()
+                        deleted += 1
                     continue
-                ym = (int(m.group(1)), int(m.group(2)))
-                if ym < cutoff_ym:
-                    entry.unlink()
-                    deleted += 1
+                if m_monthly := _MONTHLY_CSV_NAME_RE.match(entry.name):
+                    ym = (int(m_monthly.group(1)), int(m_monthly.group(2)))
+                    if ym < cutoff_ym:
+                        entry.unlink()
+                        deleted += 1
 
         if self.runs_dir.exists():
             for entry in self.runs_dir.iterdir():
@@ -173,13 +329,8 @@ class AuditLogger:
                 m = _JSONL_NAME_RE.match(entry.name)
                 if not m:
                     continue
-                try:
-                    file_date = datetime(
-                        int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=timezone.utc
-                    ).date()
-                except ValueError:
-                    continue
-                if file_date < cutoff_date:
+                file_date = _parse_ymd(m)
+                if file_date is not None and file_date < cutoff_date:
                     entry.unlink()
                     deleted += 1
 

@@ -5,8 +5,10 @@ from __future__ import annotations
 import csv
 import json
 import threading
+import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from log_sync.audit import CSV_COLUMNS, AuditLogger
 from log_sync.runner import RcloneInvocation, RunResult
@@ -16,9 +18,6 @@ def _make_inv(daily_append: bool = False) -> RcloneInvocation:
     return RcloneInvocation(
         argv=["rclone", "copy", "src:Logs", "dst:bucket/t1/Logs"],
         env={},
-        redacted_argv=["rclone", "copy", "src:Logs", "dst:bucket/t1/Logs"],
-        source_uri="src:Logs",
-        dest_uri="dst:bucket/t1/Logs",
         max_age="24h",
         min_age="90s" if not daily_append else None,
         daily_append=daily_append,
@@ -81,7 +80,7 @@ def test_csv_header_once_and_jsonl_stderr_tail_filtering(tmp_path: Path) -> None
             now_utc=now,
         )
 
-    csv_file = tmp_path / "audit-2026-12.csv"
+    csv_file = tmp_path / "audit-2026-12-16.csv"
     with csv_file.open("r", encoding="utf-8", newline="") as f:
         rows = list(csv.reader(f))
     assert rows[0] == CSV_COLUMNS
@@ -120,7 +119,7 @@ def test_secret_redaction_in_summary_and_stderr_tail(tmp_path: Path) -> None:
         now_utc=now,
     )
 
-    csv_text = (tmp_path / "audit-2026-12.csv").read_text(encoding="utf-8")
+    csv_text = (tmp_path / "audit-2026-12-16.csv").read_text(encoding="utf-8")
     jsonl_text = (tmp_path / "runs" / "2026-12-16.jsonl").read_text(encoding="utf-8")
     for text in (csv_text, jsonl_text):
         assert smb_secret not in text
@@ -129,18 +128,9 @@ def test_secret_redaction_in_summary_and_stderr_tail(tmp_path: Path) -> None:
 
 
 def test_prune_old_logs(tmp_path: Path) -> None:
-    """Deletes rotated CSV and JSONL files older than retention_days while keeping recent ones."""
+    """Deletes rotated zip, CSV, and JSONL files older than retention_days while keeping recent ones."""
     runs_dir = tmp_path / "runs"
     runs_dir.mkdir(parents=True)
-
-    old_csv = tmp_path / "audit-2026-09.csv"
-    keep_csv = tmp_path / "audit-2026-11.csv"
-    curr_csv = tmp_path / "audit-2026-12.csv"
-    old_jsonl = runs_dir / "2026-11-01.jsonl"
-    keep_jsonl = runs_dir / "2026-12-01.jsonl"
-
-    for p in (old_csv, keep_csv, curr_csv, old_jsonl, keep_jsonl):
-        p.write_text("x\n", encoding="utf-8")
 
     now = datetime(2026, 12, 16, 0, 0, tzinfo=timezone.utc)
     logger = AuditLogger(
@@ -148,17 +138,162 @@ def test_prune_old_logs(tmp_path: Path) -> None:
         run_id="prune",
         retention_days=30,
         secrets_to_redact=[],
+        now_utc=now,
     )
-    # Re-create and prune with deterministic now_utc
-    old_csv.write_text("x\n", encoding="utf-8")
-    old_jsonl.write_text("x\n", encoding="utf-8")
+
+    old_zip = tmp_path / "audit-2026-11-01.zip"
+    keep_zip = tmp_path / "audit-2026-12-01.zip"
+    old_legacy_csv = tmp_path / "audit-2026-09.csv"
+    keep_legacy_csv = tmp_path / "audit-2026-11.csv"
+    old_daily_csv = tmp_path / "audit-2026-11-10.csv"
+    curr_csv = tmp_path / "audit-2026-12-16.csv"
+    old_jsonl = runs_dir / "2026-11-01.jsonl"
+    keep_jsonl = runs_dir / "2026-12-01.jsonl"
+
+    for p in (
+        old_zip,
+        keep_zip,
+        old_legacy_csv,
+        keep_legacy_csv,
+        old_daily_csv,
+        curr_csv,
+        old_jsonl,
+        keep_jsonl,
+    ):
+        p.write_text("x\n", encoding="utf-8")
+
     deleted = logger.prune_old_logs(now_utc=now)
-    assert deleted == 2
-    assert not old_csv.exists()
+    assert deleted == 4
+    assert not old_zip.exists()
+    assert not old_legacy_csv.exists()
+    assert not old_daily_csv.exists()
     assert not old_jsonl.exists()
-    assert keep_csv.exists()
+    assert keep_zip.exists()
+    assert keep_legacy_csv.exists()
     assert curr_csv.exists()
     assert keep_jsonl.exists()
+
+
+def test_daily_rotation_zips_previous_day_and_creates_new_files(tmp_path: Path) -> None:
+    """24h rollover zips yesterday's CSV and JSONL into log_dir and creates fresh daily files."""
+    ist = ZoneInfo("Asia/Kolkata")
+    day1_utc = datetime(2026, 12, 16, 23, 50, tzinfo=ist).astimezone(timezone.utc)
+    day2_utc = datetime(2026, 12, 17, 0, 5, tzinfo=ist).astimezone(timezone.utc)
+
+    logger = AuditLogger(
+        log_dir=tmp_path,
+        run_id="rot1",
+        retention_days=30,
+        secrets_to_redact=[],
+        tz_name="Asia/Kolkata",
+        now_utc=day1_utc,
+    )
+    inv = _make_inv()
+    logger.log_event(
+        target_name="t1",
+        folder_resolved="Logs",
+        result=_make_res("ok"),
+        invocation=inv,
+        now_utc=day1_utc,
+    )
+
+    day1_csv = tmp_path / "audit-2026-12-16.csv"
+    day1_jsonl = tmp_path / "runs" / "2026-12-16.jsonl"
+    assert day1_csv.is_file()
+    assert day1_jsonl.is_file()
+    expected_csv_bytes = day1_csv.read_bytes()
+    expected_jsonl_bytes = day1_jsonl.read_bytes()
+
+    # Cross midnight in Asia/Kolkata -> zips day 1 into log_dir and creates empty day 2 files
+    archived = logger.rotate_if_needed(now_utc=day2_utc, create_today=True)
+    zip_path = tmp_path / "audit-2026-12-16.zip"
+    assert archived == [zip_path]
+    assert zip_path.is_file()
+    assert not day1_csv.exists()
+    assert not day1_jsonl.exists()
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        assert sorted(zf.namelist()) == ["2026-12-16.jsonl", "audit-2026-12-16.csv"]
+        assert zf.read("audit-2026-12-16.csv") == expected_csv_bytes
+        assert zf.read("2026-12-16.jsonl") == expected_jsonl_bytes
+
+    day2_csv = tmp_path / "audit-2026-12-17.csv"
+    day2_jsonl = tmp_path / "runs" / "2026-12-17.jsonl"
+    assert day2_csv.is_file()
+    assert day2_jsonl.is_file()
+    assert day2_jsonl.read_text(encoding="utf-8") == ""
+
+    # Logging on day 2 appends to the newly created files without duplicating the CSV header
+    logger.log_event(
+        target_name="t2",
+        folder_resolved="Logs",
+        result=_make_res("ok"),
+        invocation=inv,
+        now_utc=day2_utc,
+    )
+    with day2_csv.open("r", encoding="utf-8", newline="") as f:
+        rows = list(csv.reader(f))
+    assert rows[0] == CSV_COLUMNS
+    assert len(rows) == 2
+    assert rows[1][2] == "t2"
+    assert len(day2_jsonl.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_rotation_on_timezone_boundary_and_startup_catchup(tmp_path: Path) -> None:
+    """Uses configured timezone midnight boundary and archives unrotated past files at startup."""
+    # 18:29 UTC is 23:59 IST on 2026-12-16; 18:30 UTC is 00:00 IST on 2026-12-17.
+    before_midnight_utc = datetime(2026, 12, 16, 18, 29, tzinfo=timezone.utc)
+    after_midnight_utc = datetime(2026, 12, 16, 18, 30, tzinfo=timezone.utc)
+
+    logger = AuditLogger(
+        log_dir=tmp_path,
+        run_id="tz1",
+        retention_days=30,
+        secrets_to_redact=[],
+        tz_name="Asia/Kolkata",
+        now_utc=before_midnight_utc,
+    )
+    inv = _make_inv()
+    logger.log_event(
+        target_name="before",
+        folder_resolved="Logs",
+        result=_make_res("ok"),
+        invocation=inv,
+        now_utc=before_midnight_utc,
+    )
+    assert (tmp_path / "audit-2026-12-16.csv").is_file()
+    assert (tmp_path / "runs" / "2026-12-16.jsonl").is_file()
+
+    # Rollover triggered directly by log_event at 00:00 IST
+    logger.log_event(
+        target_name="after",
+        folder_resolved="Logs",
+        result=_make_res("ok"),
+        invocation=inv,
+        now_utc=after_midnight_utc,
+    )
+    assert (tmp_path / "audit-2026-12-16.zip").is_file()
+    assert not (tmp_path / "audit-2026-12-16.csv").exists()
+    assert not (tmp_path / "runs" / "2026-12-16.jsonl").exists()
+    assert (tmp_path / "audit-2026-12-17.csv").is_file()
+    assert (tmp_path / "runs" / "2026-12-17.jsonl").is_file()
+
+    # New instance starting on day 3 archives leftover day 2 files (even if only one file exists)
+    day3_utc = datetime(2026, 12, 17, 19, 0, tzinfo=timezone.utc)  # 2026-12-18 00:30 IST
+    (tmp_path / "runs" / "2026-12-15.jsonl").write_text('{"orphan": true}\n', encoding="utf-8")
+    AuditLogger(
+        log_dir=tmp_path,
+        run_id="tz2",
+        retention_days=30,
+        secrets_to_redact=[],
+        tz_name="Asia/Kolkata",
+        now_utc=day3_utc,
+    )
+    assert (tmp_path / "audit-2026-12-17.zip").is_file()
+    assert (tmp_path / "audit-2026-12-15.zip").is_file()
+    assert not (tmp_path / "audit-2026-12-17.csv").exists()
+    assert not (tmp_path / "runs" / "2026-12-17.jsonl").exists()
+    assert not (tmp_path / "runs" / "2026-12-15.jsonl").exists()
 
 
 def test_concurrent_writes_from_8_threads(tmp_path: Path) -> None:
@@ -188,7 +323,7 @@ def test_concurrent_writes_from_8_threads(tmp_path: Path) -> None:
     for t in threads:
         t.join(timeout=5.0)
 
-    csv_file = tmp_path / "audit-2026-12.csv"
+    csv_file = tmp_path / "audit-2026-12-16.csv"
     with csv_file.open("r", encoding="utf-8", newline="") as f:
         rows = list(csv.reader(f))
     assert len(rows) == 81  # 1 header + 80 rows

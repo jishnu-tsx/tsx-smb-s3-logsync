@@ -8,10 +8,10 @@ import pytest
 from pydantic import ValidationError
 
 from log_sync.config import (
+    STRFTIME_DIRECTIVE_RE,
     AppConfig,
     S3Config,
     TargetConfig,
-    find_destination_collisions,
     load_config,
 )
 from tests.conftest import make_app_config, make_global_dict, make_s3_dict, make_target_dict
@@ -29,6 +29,9 @@ def test_load_example_yaml(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
         """
 targets:
   - name: "spi_line1_01"
+    plant_name: "plant1"
+    bay_name: "bay1"
+    side: "TOP"
     daily_append: false
     ip: "10.10.1.11"
     port: 445
@@ -43,6 +46,9 @@ targets:
     min_age: "90s"
     bwlimit: "4M"
   - name: "pnp_line1_02"
+    plant_name: "plant1"
+    bay_name: "bay1"
+    side: "TOP"
     daily_append: true
     ip: "10.10.1.12"
     domain: null
@@ -58,6 +64,9 @@ targets:
     min_age: null
     bwlimit: "4M"
   - name: "aoi_line1_03"
+    plant_name: "plant1"
+    bay_name: "bay2"
+    side: "BOT"
     daily_append: false
     ip: "10.10.1.13"
     domain: "FACTORY"
@@ -175,21 +184,39 @@ def test_env_fallbacks_and_max_age_precedence(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_build_s3_dest_path_machine_scoped() -> None:
-    """Identical shares/subpaths on different machines produce distinct S3 prefixes."""
+    """Builds <bucket>/<prefix>/<plant_name>/<bay_name>/<side>/<target.name>/<smb_share>/... without machine IP."""
     s3 = S3Config.model_validate(make_s3_dict(prefix="prod/line1"))
     t1 = TargetConfig.model_validate(
-        make_target_dict(name="aoi_01", smb_share="LogsShare", smb_subpath="reports/output")
+        make_target_dict(
+            name="aoi_01",
+            plant_name="plantA",
+            bay_name="bay2",
+            side="TOP",
+            ip="10.10.1.11",
+            smb_share="LogsShare",
+            smb_subpath="reports/output",
+        )
     )
     t2 = TargetConfig.model_validate(
-        make_target_dict(name="aoi_02", smb_share="LogsShare", smb_subpath="reports/output")
+        make_target_dict(
+            name="aoi_01",
+            plant_name="plantA",
+            bay_name="bay2",
+            side="BOT",
+            ip="10.10.1.12",
+            smb_share="LogsShare",
+            smb_subpath="reports/output",
+        )
     )
     p1 = t1.build_s3_dest_path(s3)
     p2 = t2.build_s3_dest_path(s3)
-    assert p1 == "plant-raw-logs/prod/line1/aoi_01/LogsShare/reports/output"
-    assert p2 == "plant-raw-logs/prod/line1/aoi_02/LogsShare/reports/output"
+    assert p1 == "plant-raw-logs/prod/line1/plantA/bay2/TOP/aoi_01/LogsShare/reports/output"
+    assert p2 == "plant-raw-logs/prod/line1/plantA/bay2/BOT/aoi_01/LogsShare/reports/output"
     assert p1 != p2
+    assert "10.10.1.11" not in p1
+    assert "10.10.1.12" not in p2
     assert t1.build_s3_dest_path(s3, "2026-12-16") == (
-        "plant-raw-logs/prod/line1/aoi_01/LogsShare/reports/output/2026-12-16"
+        "plant-raw-logs/prod/line1/plantA/bay2/TOP/aoi_01/LogsShare/reports/output/2026-12-16"
     )
 
 
@@ -305,18 +332,31 @@ def test_password_obscured_required_and_masked() -> None:
     t_inline = TargetConfig.model_validate(make_target_dict(password_obscured="TOP_SECRET_OBS"))
     assert "TOP_SECRET_OBS" not in repr(t_inline)
     assert "TOP_SECRET_OBS" not in str(t_inline)
-    assert t_inline.resolve_password_obscured().get_secret_value() == "TOP_SECRET_OBS"
+    assert t_inline.password_obscured.get_secret_value() == "TOP_SECRET_OBS"
 
 
-def test_rejects_duplicates_unknown_keys_disabled_only_and_collisions() -> None:
-    """Rejects duplicate names, extra keys, all-disabled targets, and destination collisions."""
+def test_rejects_duplicates_unknown_keys_and_disabled_only() -> None:
+    """Rejects duplicate (plant_name, bay_name, side, name), extra keys, and all-disabled targets."""
     with pytest.raises(ValidationError, match="Duplicate target name"):
         make_app_config(
             targets=[
-                make_target_dict(name="dup"),
-                make_target_dict(name="dup", ip="10.10.1.12"),
+                make_target_dict(name="dup", side="TOP"),
+                make_target_dict(name="dup", side="TOP", ip="10.10.1.12"),
             ]
         )
+
+    cfg_both_sides = make_app_config(
+        targets=[
+            make_target_dict(name="aoi", plant_name="plant1", bay_name="bay1", side="TOP", ip="10.10.1.11"),
+            make_target_dict(name="aoi", plant_name="plant1", bay_name="bay1", side="BOT", ip="10.10.1.12"),
+            make_target_dict(name="aoi", plant_name="plant1", bay_name="bay2", side="TOP", ip="10.10.1.13"),
+        ]
+    )
+    assert [t.target_key for t in cfg_both_sides.targets] == [
+        ("plant1", "bay1", "TOP", "aoi"),
+        ("plant1", "bay1", "BOT", "aoi"),
+        ("plant1", "bay2", "TOP", "aoi"),
+    ]
 
     with pytest.raises(ValidationError):
         AppConfig.model_validate({"unknown_key": 123, "targets": [make_target_dict()]})
@@ -324,18 +364,134 @@ def test_rejects_duplicates_unknown_keys_disabled_only_and_collisions() -> None:
     with pytest.raises(ValidationError, match="At least one target must be enabled"):
         make_app_config(targets=[make_target_dict(enabled=False)])
 
-    # Direct collision detection test using model_construct to verify find_destination_collisions
-    t1 = TargetConfig.model_validate(
-        make_target_dict(name="same_name", smb_share="Logs", smb_subpath="a")
+
+def test_plant_bay_and_side_mandatory_validation() -> None:
+    """Enforces mandatory plant_name, bay_name, and Literal['TOP', 'BOT'] side."""
+    for missing_field in ("plant_name", "bay_name", "side"):
+        d = make_target_dict()
+        d.pop(missing_field)
+        with pytest.raises(ValidationError):
+            TargetConfig.model_validate(d)
+
+    for bad_loc in ("", "   ", "a/b", r"a\b", ".", "..", "a\nb"):
+        with pytest.raises(ValidationError):
+            TargetConfig.model_validate(make_target_dict(plant_name=bad_loc))
+        with pytest.raises(ValidationError):
+            TargetConfig.model_validate(make_target_dict(bay_name=bad_loc))
+
+    for bad_side in ("BOTTOM", "top", "bot", "", "LEFT"):
+        with pytest.raises(ValidationError):
+            TargetConfig.model_validate(make_target_dict(side=bad_side))
+
+    t_top = TargetConfig.model_validate(
+        make_target_dict(plant_name=" Plant 1 ", bay_name=" Bay A ", side=" TOP ")
     )
-    t2 = TargetConfig.model_validate(
-        make_target_dict(name="same_name", smb_share="Logs", smb_subpath="a/b")
+    assert t_top.plant_name == "Plant 1"
+    assert t_top.bay_name == "Bay A"
+    assert t_top.side == "TOP"
+
+    t_bot = TargetConfig.model_validate(make_target_dict(side="BOT"))
+    assert t_bot.side == "BOT"
+
+
+def test_subfolder_pruning_rejects_max_depth_1_and_validates_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rejects max_depth: 1 whenever subfolder_prefixes or subfolder_date_format is set."""
+    # subfolder_prefixes with max_depth=1 must fail
+    with pytest.raises(ValidationError, match="max_depth: 1"):
+        TargetConfig.model_validate(
+            make_target_dict(
+                max_depth=1,
+                subfolder_prefixes=["machineA0id1[@$@]"],
+            )
+        )
+
+    # subfolder_date_format with max_depth=1 must fail
+    with pytest.raises(ValidationError, match="max_depth: 1"):
+        TargetConfig.model_validate(
+            make_target_dict(
+                max_depth=1,
+                subfolder_date_format="%Y-%m-%d-%H-%M",
+            )
+        )
+
+    # Both with max_depth=1 must fail
+    with pytest.raises(ValidationError, match="max_depth: 1"):
+        TargetConfig.model_validate(
+            make_target_dict(
+                max_depth=1,
+                subfolder_prefixes=["machineA0id1[@$@]"],
+                subfolder_date_format="%Y-%m-%d-%H-%M",
+            )
+        )
+
+    # Invalid prefix / date_format values must fail
+    for bad_prefix in ("", "   ", "a/b", r"a\b", ".", ".."):
+        with pytest.raises(ValidationError):
+            TargetConfig.model_validate(
+                make_target_dict(max_depth=2, subfolder_prefixes=[bad_prefix])
+            )
+    for bad_fmt in ("", "   ", "%Y/%m/%d", r"%Y\%m\%d", "literal-only", "%S", "%T", "%r", "%X", "%c", "%s"):
+        with pytest.raises(ValidationError):
+            TargetConfig.model_validate(
+                make_target_dict(max_depth=2, subfolder_date_format=bad_fmt)
+            )
+
+    for good_fmt in ("%Y-%m-%d-%H-%M-%S", "%H-%M-%S.%f_%Y-%m-%d", "%Y-%m-%d-%H-%M-%-S"):
+        t_good = TargetConfig.model_validate(
+            make_target_dict(max_depth=2, subfolder_date_format=good_fmt)
+        )
+        assert t_good.subfolder_date_format == good_fmt
+
+    # max_depth=2 and max_depth=None are accepted and prefixes deduplicated
+    t_depth2 = TargetConfig.model_validate(
+        make_target_dict(
+            max_depth=2,
+            subfolder_prefixes=["machineA0id1[@$@]", " machineA0id1[@$@] ", "lineB[@$@]"],
+            subfolder_date_format="%Y-%m-%d-%H-%M",
+        )
     )
-    constructed = AppConfig.model_construct(
-        global_=make_app_config().global_,
-        s3=make_app_config().s3,
-        targets=[t1, t2],
+    assert t_depth2.max_depth == 2
+    assert t_depth2.subfolder_prefixes == ["machineA0id1[@$@]", "lineB[@$@]"]
+    assert t_depth2.subfolder_date_format == "%Y-%m-%d-%H-%M"
+
+    t_unlimited = TargetConfig.model_validate(
+        make_target_dict(
+            max_depth=None,
+            subfolder_prefixes=["machineA0id1[@$@]"],
+        )
     )
-    collisions = find_destination_collisions(constructed)
-    assert len(collisions) == 1
-    assert "S3 destination collision" in collisions[0]
+    assert t_unlimited.max_depth is None
+
+    # daily_append=True combined with subfolder_* must fail
+    with pytest.raises(ValidationError, match="daily_append"):
+        TargetConfig.model_validate(
+            make_target_dict(
+                daily_append=True,
+                min_age=None,
+                max_depth=2,
+                subfolder_prefixes=["machineA0id1[@$@]"],
+            )
+        )
+    with pytest.raises(ValidationError, match="daily_append"):
+        TargetConfig.model_validate(
+            make_target_dict(
+                daily_append=True,
+                min_age=None,
+                max_depth=2,
+                subfolder_date_format="%Y-%m-%d-%H-%M",
+            )
+        )
+
+    # min_age >= max_age must fail on TargetConfig and against GlobalConfig.max_age
+    with pytest.raises(ValidationError, match="min_age"):
+        TargetConfig.model_validate(make_target_dict(min_age="5m", max_age="5m"))
+    with pytest.raises(ValidationError, match="min_age"):
+        TargetConfig.model_validate(make_target_dict(min_age="10m", max_age="5m"))
+    monkeypatch.setenv("SYNC_MAX_AGE", "1m")
+    with pytest.raises(ValidationError, match="min_age"):
+        AppConfig.model_validate(
+            {"targets": [make_target_dict(min_age="90s", max_age=None)]}
+        )
+    assert STRFTIME_DIRECTIVE_RE.pattern

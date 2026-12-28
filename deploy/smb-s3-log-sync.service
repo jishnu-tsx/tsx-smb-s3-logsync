@@ -1,0 +1,46 @@
+[Unit]
+Description=SMB to S3 Log Sync Daemon
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+# Replaced at install time with numeric UID/GID from `getent passwd 4515283`
+# because systemd treats an all-digit User= value as a UID, not a username lookup.
+User=__SVC_UID__
+Group=__SVC_GID__
+WorkingDirectory=__APP_DIR__
+EnvironmentFile=__APP_DIR__/.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+# Keep HOME at the user's home directory so ~/.aws CLI credentials remain discoverable;
+# redirect rclone cache/config/temp into PrivateTmp (/tmp).
+Environment=XDG_CACHE_HOME=/tmp/rclone-cache
+Environment=XDG_CONFIG_HOME=/tmp/rclone-config
+Environment=RCLONE_TEMP_DIR=/tmp
+ExecStart=__APP_DIR__/bin/envinit __APP_DIR__/.venv/bin/python -m log_sync.main --config __APP_DIR__/config/targets.yaml
+
+# Clean shutdown + cgroup cleanup of any child rclone processes
+KillMode=control-group
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+# Auto-restart on crashes or healthcheck SIGKILL, but stop on fatal config/lock/auth exit codes
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=10 11 12 20
+
+# Host hardening: ProtectHome=false allows running from /home/<user>/... and reading ~/.aws,
+# while ProtectSystem=strict keeps the OS read-only except ReadWritePaths (logs/).
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=false
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+ReadWritePaths=__APP_DIR__/logs
+
+[Install]
+WantedBy=multi-user.target
